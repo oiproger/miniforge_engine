@@ -35,6 +35,7 @@ import {
   Route,
   Wifi,
   Trash2,
+  ClipboardPaste,
 } from 'lucide-react'
 import {
   getScene,
@@ -99,6 +100,9 @@ const COMPONENT_CATALOG: ComponentMeta[] = [
 const names: Record<string, string> = Object.fromEntries(COMPONENT_CATALOG.map((c) => [c.type, c.name]))
 const icons: Record<string, typeof Box> = Object.fromEntries(COMPONENT_CATALOG.map((c) => [c.type, c.icon]))
 const titleCase = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
+/** Component clipboard shared across entities for Copy / Paste Component (module scope: survives entity switches). */
+let componentClipboard: Component | null = null
+let clipboardGeneration = 0
 const networkFieldOptions = (entity?: { properties: Record<string, any>; components: Component[] }): string[] => {
   if (!entity) return []
   const result: string[] = []
@@ -326,6 +330,7 @@ export function Inspector({
   }, [adding])
   const [compSearch, setCompSearch] = useState('')
   const [feedback, setFeedback] = useState('')
+  const [clipboardTick, setClipboardTick] = useState(clipboardGeneration)
   const scene = getScene(project),
     entity = scene.entities.find((e) => e.id === entityId)
   function edit(fn: (p: Project) => void) {
@@ -569,6 +574,11 @@ export function Inspector({
           name={names[c.type] || titleCase(c.type)}
           enabled={c.enabled}
           toggle={() => prop('enabled', c.enabled === false)}
+          copy={() => {
+            componentClipboard = structuredClone(c)
+            clipboardGeneration++
+            setClipboardTick(clipboardGeneration)
+          }}
           remove={() => editEntity((e) => e.components.splice(i, 1))}
         >
           {c.type === 'terrain' && (
@@ -1577,6 +1587,21 @@ export function Inspector({
             >
               <Plus size={14} /> Add component
             </button>
+            {clipboardTick >= 0 && componentClipboard && (
+              <button
+                type="button"
+                className="mf-add mf-paste"
+                onClick={() => {
+                  const clip = componentClipboard
+                  if (!clip) return
+                  const pasted = structuredClone(clip)
+                  editEntity((e) => e.components.push(pasted))
+                  setFeedback('Pasted ' + (names[pasted.type] || pasted.type))
+                }}
+              >
+                <ClipboardPaste size={14} /> Paste {names[componentClipboard.type] || componentClipboard.type}
+              </button>
+            )}
             {adding && (
               <div
                 ref={compPopRef}
