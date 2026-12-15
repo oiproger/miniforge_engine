@@ -45,6 +45,7 @@ import {
   makeParticleAsset,
   PARTICLE_PRESETS,
   makeNavZone,
+  makeReverbZone,
   makeDefaultEventGraph,
   parseEventGraph,
   bakeNavZone,
@@ -91,6 +92,7 @@ const COMPONENT_CATALOG: ComponentMeta[] = [
   { type: 'behavior', name: 'Behavior', category: 'Logic', desc: 'Built-in player, NPC, save & gameplay module', icon: Zap, keywords: 'player npc coin hazard save' },
   { type: 'eventGraph', name: 'Event Graph', category: 'Logic', desc: 'Blueprint node graph (events, variables, functions)', icon: GitBranch, keywords: 'blueprint event graph logic rule trigger' },
   { type: 'audio', name: 'Audio Source', category: 'Audio', desc: '3D spatial or ambient sound emitter', icon: AudioLines, keywords: 'sound music sfx hrtf' },
+  { type: 'reverbZone', name: 'Reverb / Music Zone', category: 'Audio', desc: 'Trigger zone: reverb blend or music crossfade on enter', icon: AudioLines, keywords: 'reverb music ambience zone trigger fade cave hall' },
   { type: 'animation', name: 'Animation Player', category: 'Animation', desc: 'Play glTF skeletal / transform clips', icon: Film, keywords: 'clip gltf keyframe' },
   { type: 'navZone', name: 'NavGrid Zone', category: 'Navigation', desc: 'Bakeable A* pathfinding grid + Off-Mesh Links', icon: Compass, keywords: 'navmesh pathfinding astar npc walk' },
   { type: 'networkSync', name: 'Network Sync', category: 'Logic', desc: 'Replicate transforms, visibility, lifecycle and selected component/property fields', icon: Wifi, keywords: 'multiplayer network sync rpc webrtc websocket' },
@@ -216,7 +218,6 @@ function BehaviorPicker({
     return () => {
       window.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey)
-      window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }
   }, [open])
@@ -324,7 +325,6 @@ export function Inspector({
     return () => {
       window.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey)
-      window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }
   }, [adding])
@@ -446,7 +446,21 @@ export function Inspector({
         })
         break
       case 'audio':
-        Object.assign(item, { asset: '', volume: 1 })
+        Object.assign(item, {
+          asset: '',
+          volume: 1,
+          spatial: true,
+          radius: 12,
+          refDistance: 2,
+          rolloff: 1.2,
+          pitch: 1,
+          loop: true,
+          bus: 'ambient',
+          autoPlay: true,
+        })
+        break
+      case 'reverbZone':
+        Object.assign(item, makeReverbZone('reverb'))
         break
       case 'particle':
         Object.assign(item, {
@@ -1214,6 +1228,83 @@ export function Inspector({
             <>
               {link('Audio clip', 'audio', 'asset')}
               {num('Volume', 'volume', 1, 0, 1)}
+              <Field label="Spatial 3D">
+                <input
+                  type="checkbox"
+                  checked={c.spatial !== false}
+                  onChange={(e) => prop('spatial', e.target.checked)}
+                />
+              </Field>
+              {c.spatial !== false && (
+                <>
+                  {num('Radius (m)', 'radius', 12, 1, 200)}
+                  {num('Ref distance', 'refDistance', 2, 0.1, 50, 0.1)}
+                  {num('Rolloff', 'rolloff', 1.2, 0.1, 4, 0.1)}
+                </>
+              )}
+              {num('Pitch', 'pitch', 1, 0.1, 3, 0.05)}
+              <Field label="Loop">
+                <input
+                  type="checkbox"
+                  checked={c.loop !== false}
+                  onChange={(e) => prop('loop', e.target.checked)}
+                />
+              </Field>
+              <Field label="Auto-play on start">
+                <input
+                  type="checkbox"
+                  checked={c.autoPlay !== false}
+                  onChange={(e) => prop('autoPlay', e.target.checked)}
+                />
+              </Field>
+              {select('Bus', ['sfx', 'ambient', 'ui'], c.bus || 'ambient', (bus) => prop('bus', bus))}
+            </>
+          )}
+          {c.type === 'reverbZone' && (
+            <>
+              {select('Mode', ['reverb', 'music', 'ambience'], c.mode || 'reverb', (mode) => prop('mode', mode))}
+              {c.mode !== 'reverb' && link('Audio clip', 'audio', 'asset')}
+              {select('Shape', ['box', 'sphere'], c.shape || 'box', (shape) => prop('shape', shape))}
+              <Field label="Size X (m)">
+                <Numeric
+                  label="Size X (m)"
+                  value={(c.size ?? [8, 3, 8])[0]}
+                  min={0.5}
+                  max={200}
+                  step={0.5}
+                  change={(v) => prop('size', [v, (c.size ?? [8, 3, 8])[1], (c.size ?? [8, 3, 8])[2]])}
+                />
+              </Field>
+              <Field label="Size Y (m)">
+                <Numeric
+                  label="Size Y (m)"
+                  value={(c.size ?? [8, 3, 8])[1]}
+                  min={0.5}
+                  max={100}
+                  step={0.5}
+                  change={(v) => prop('size', [(c.size ?? [8, 3, 8])[0], v, (c.size ?? [8, 3, 8])[2]])}
+                />
+              </Field>
+              <Field label="Size Z (m)">
+                <Numeric
+                  label="Size Z (m)"
+                  value={(c.size ?? [8, 3, 8])[2]}
+                  min={0.5}
+                  max={200}
+                  step={0.5}
+                  change={(v) => prop('size', [(c.size ?? [8, 3, 8])[0], (c.size ?? [8, 3, 8])[1], v])}
+                />
+              </Field>
+              {c.mode === 'reverb' && num('Reverb amount', 'reverbAmount', 0.35, 0, 1, 0.05)}
+              {num('Volume', 'volume', 0.8, 0, 1, 0.05)}
+              {num('Fade time (s)', 'fadeTime', 0.8, 0.05, 8, 0.05)}
+              <Field label="Trigger once">
+                <input
+                  type="checkbox"
+                  checked={Boolean(c.once)}
+                  onChange={(e) => prop('once', e.target.checked)}
+                />
+              </Field>
             </>
           )}
           {c.type === 'script' && (
