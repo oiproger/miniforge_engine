@@ -35,6 +35,7 @@ interface ExecScope {
   edges: GraphEdge[]
   fn?: GraphFunction
   eventData: Record<string, any>
+  reads?: Map<string, Record<string, any>>
   nodeOutputs: Map<string, Record<string, any>>
   returnValues?: Record<string, any>
   returned?: boolean
@@ -82,7 +83,7 @@ export function createEventGraphLifecycle(
 
   const resolveEntityId = (raw: any): string => {
     const s = String(raw ?? '').trim()
-    return s || api.entity.id
+    return !s || s === 'self' ? api.entity.id : s
   }
 
   function evalInput(scope: ExecScope, node: GraphNode, pinId: string, fallback?: any, depth = 0): any {
@@ -96,15 +97,17 @@ export function createEventGraphLifecycle(
 
   function evalOutput(scope: ExecScope, nodeId: string, pinId: string, depth = 0): any {
     if (depth > MAX_CALL_DEPTH) return undefined
-    const cached = scope.nodeOutputs.get(nodeId)
+    const cached = scope.nodeOutputs.get(nodeId) ?? scope.reads?.get(nodeId)
     if (cached && pinId in cached) return cached[pinId]
     const node = scope.nodes.get(nodeId)
     if (!node) return undefined
 
     const out = evalPureNode(scope, node, depth)
     if (out) {
-      // Database reads may be repeated after a write in the same execution.
-      if (!node.type.startsWith('db.')) scope.nodeOutputs.set(nodeId, { ...(cached || {}), ...out })
+      // A random sample belongs to the event. Derived values depend on mutable state
+      // and only remain valid while evaluating inputs of the current action.
+      if (node.type === 'math.random') scope.nodeOutputs.set(nodeId, out)
+      else (scope.reads ??= new Map()).set(nodeId, out)
       return out[pinId]
     }
     return undefined
@@ -194,7 +197,7 @@ export function createEventGraphLifecycle(
       case 'vec3.math': {
         const a = toVec3(get('a', [0, 0, 0]))
         const b = toVec3(get('b', [0, 0, 0]))
-        const s = Number(get('scalar', 1)) || 1
+        const s = Number(get('scalar', 1)) || 0
         const op = String(node.config?.op || 'add')
         let vec: Vec3 = [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
         if (op === 'sub') vec = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -322,6 +325,30 @@ export function createEventGraphLifecycle(
           scale: entity?.getWorldScale(new Vector3()).toArray() ?? [1, 1, 1],
         }
       }
+      case 'steam.getUserName':
+        return { name: api.steam.getUser().name }
+      case 'net.getEntityVar':
+        return { value: api.net.getEntityVar(resolveEntityId(get('id')), String(get('key', 'hp')), get('fallback', 0)) }
+      case 'net.isHost':
+        return { isHost: api.net.isHost() }
+      case 'net.peerId':
+        return { peerId: api.net.peerId() }
+      case 'net.playerCount':
+        return { count: api.net.getPeers().length }
+      case 'input.gamepadAxis':
+        return { value: api.input.gamepadAxis(Number(get('axis', 0)), Number(get('pad', 0))) }
+      case 'input.gamepadButton':
+        return { pressed: api.input.gamepadButton(Number(get('button', 0)), Number(get('pad', 0))) }
+      case 'input.gamepadConnected':
+        return { connected: api.input.isGamepadConnected(Number(get('pad', 0))) }
+      case 'anim.getState':
+        return { state: api.animation.getCurrentState(resolveEntityId(get('id'))) ?? '' }
+      case 'entity.hasTag':
+        return { result: api.hasTag(resolveEntityId(get('entity')), String(get('tag', 'enemy'))) }
+      case 'entity.getTags': {
+        const tags = api.getTags(resolveEntityId(get('entity')))
+        return { tags, count: tags.length }
+      }
       case 'net.getSyncedField':
         return { value: api.net.getSyncedField(resolveEntityId(get('id', '')), String(get('path', ''))) }
       case 'net.status':
@@ -435,6 +462,7 @@ export function createEventGraphLifecycle(
   ) {
     if (destroyed || scope.returned) return
     if (++budget.steps > MAX_STEPS) return
+    scope.reads?.clear()
     const get = (pin: string, fb?: any) => evalInput(scope, node, pin, fb, depth)
     const setOut = (vals: Record<string, any>) => {
       scope.nodeOutputs.set(node.id, { ...(scope.nodeOutputs.get(node.id) || {}), ...vals })
@@ -478,7 +506,7 @@ export function createEventGraphLifecycle(
         const last = Math.floor(Number(get('last', 5)) || 0)
         const cap = Math.min(last, first + 500)
         for (let idx = first; idx <= cap; idx++) {
-          if (destroyed || scope.returned) return
+          if (destroyed || scope.returned || budget.steps >= MAX_STEPS) return
           setOut({ index: idx })
           next('body')
         }
@@ -539,12 +567,12 @@ export function createEventGraphLifecycle(
         break
       }
       case 'vars.set': {
-        api.vars[String(get('key', ''))] = get('value')
+        api.vars[String(get('key', ''))] = get('value', 0)
         next()
         break
       }
       case 'worldState.set': {
-        api.worldState.set(String(get('key', '')), get('value'))
+        api.worldState.set(String(get('key', '')), get('value', 1))
         next()
         break
       }
@@ -1229,7 +1257,7 @@ export function createEventGraphLifecycle(
       case 'anim.playState': {
         const id = resolveEntityId(get('id', 'self'))
         const stName = String(get('state', 'Idle')).trim()
-        const bt = Number(get('blendTime', 0.2)) || 0.2
+        const bt = Number(get('blendTime', 0.2)) || 0
         if (id && stName) api.animation.playState(id, stName, bt)
         next()
         break
@@ -1447,12 +1475,17 @@ export function createEventGraphLifecycle(
       fireEvent('event.click')
     },
     onDestroy() {
-      fireEvent('event.destroy')
-      destroyed = true
-      for (const tid of activeTimers) window.clearTimeout(tid)
-      activeTimers.clear()
-      for (const off of unsubs) off()
-      unsubs.length = 0
+      if (destroyed) return
+      try {
+        fireEvent('event.destroy')
+      } finally {
+        destroyed = true
+        for (const tid of activeTimers) window.clearTimeout(tid)
+        activeTimers.clear()
+        for (const off of unsubs.splice(0)) {
+          try { off() } catch (error) { console.error('Event Graph unsubscribe', error) }
+        }
+      }
     },
   }
 }

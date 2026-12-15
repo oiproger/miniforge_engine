@@ -14,7 +14,15 @@ interface ScopeCtx {
   edges: GraphEdge[]
   graph: EventGraphData
   outVars: Map<string, string>
-  counter: { n: number }
+  counter: { n: number; work: number }
+}
+
+class NeedsInterpreter extends Error {}
+
+function checkExpansion(ctx: ScopeCtx, depth: number) {
+  // Recursive inlining can duplicate a shared subgraph exponentially.
+  if (depth > 48 || ++ctx.counter.work > 12000)
+    throw new NeedsInterpreter('cyclic or oversized graph')
 }
 
 const lit = (v: unknown) => JSON.stringify(v === undefined ? null : v)
@@ -22,14 +30,18 @@ const lit = (v: unknown) => JSON.stringify(v === undefined ? null : v)
 
 
 function genExpr(ctx: ScopeCtx, node: GraphNode, pinId: string, fallback: unknown, depth = 0): string {
-  if (depth > 28) return lit(fallback)
+  checkExpansion(ctx, depth)
   const edge = ctx.edges.find((e) => e.toNode === node.id && e.toPin === pinId)
   if (edge) {
     const outKey = edge.fromNode + ':' + edge.fromPin
     const bound = ctx.outVars.get(outKey)
     if (bound) return bound
     const srcNode = ctx.nodes.get(edge.fromNode)
-    if (srcNode) return genPureOutput(ctx, srcNode, edge.fromPin, depth + 1)
+    if (srcNode) {
+      const expression = genPureOutput(ctx, srcNode, edge.fromPin, depth + 1)
+      if (expression.length > 200000) throw new NeedsInterpreter('oversized expression')
+      return expression
+    }
   }
   if (node.inputs && node.inputs[pinId] !== undefined) return lit(node.inputs[pinId])
   return lit(fallback)
@@ -138,8 +150,17 @@ function genPureOutput(ctx: ScopeCtx, node: GraphNode, pinId: string, depth: num
       const list = `api.getChildren(${eid()})`
       return pinId === 'count' ? `${list}.length` : list
     }
+    case 'steam.getUserName': return 'api.steam.getUser().name'
+    case 'net.getEntityVar': return `api.net.getEntityVar(${eid('id')}, String(${g('key', 'hp')}), ${g('fallback', 0)})`
+    case 'net.isHost': return 'api.net.isHost()'
+    case 'net.peerId': return 'api.net.peerId()'
+    case 'net.playerCount': return 'api.net.getPeers().length'
+    case 'input.gamepadAxis': return `api.input.gamepadAxis(Number(${g('axis', 0)}), Number(${g('pad', 0)}))`
+    case 'input.gamepadButton': return `api.input.gamepadButton(Number(${g('button', 0)}), Number(${g('pad', 0)}))`
+    case 'input.gamepadConnected': return `api.input.isGamepadConnected(Number(${g('pad', 0)}))`
+    case 'anim.getState': return `(api.animation.getCurrentState(${eid('id')}) ?? '')`
     case 'entity.hasTag':
-      return `api.hasTag(${eid()}, String(${g('tag', '')}))`
+      return `api.hasTag(${eid()}, String(${g('tag', 'enemy')}))`
     case 'entity.getTags': {
       const list = `api.getTags(${eid()})`
       return pinId === 'count' ? `${list}.length` : list
@@ -240,7 +261,7 @@ function genPureOutput(ctx: ScopeCtx, node: GraphNode, pinId: string, depth: num
 }
 
 function genFromPin(ctx: ScopeCtx, fromNodeId: string, fromPin: string, indent: string, depth = 0): string {
-  if (depth > 40) return ''
+  checkExpansion(ctx, depth)
   const edges = ctx.edges.filter((e) => e.fromNode === fromNodeId && e.fromPin === fromPin)
   let code = ''
   for (const edge of edges) {
@@ -251,10 +272,12 @@ function genFromPin(ctx: ScopeCtx, fromNodeId: string, fromPin: string, indent: 
 }
 
 function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: string, depth: number): string {
-  const g = (p: string, fb: unknown = '') => genExpr(ctx, node, p, fb, depth)
+  const g = (p: string, fb: unknown = '') => genExpr(ctx, node, p, fb)
   const eid = (pin = 'entity') => `_eid(${g(pin, '')})`
   const next = (pin = 'exec', extraIndent = indent) => genFromPin(ctx, node.id, pin, extraIndent, depth + 1)
   const v = (p: string) => {
+    const slot = ctx.outVars.get(node.id + ':' + p)
+    if (slot) return slot
     const name = `_v${++ctx.counter.n}`
     ctx.outVars.set(node.id + ':' + p, name)
     return name
@@ -320,12 +343,12 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
     case 'var.set': {
       const varId = String(node.config?.varId || node.inputs?.varId || '')
       const out = v('value')
-      return `${indent}const ${out} = _writeVar(${lit(varId)}, ${g('value', null)});\n` + next()
+      return `${indent}${out} = _writeVar(${lit(varId)}, ${g('value', null)});\n` + next()
     }
     case 'vars.set':
       return `${indent}api.vars[String(${g('key', '')})] = ${g('value', 0)};\n` + next()
     case 'worldState.set':
-      return `${indent}api.worldState.set(String(${g('key', '')}), ${g('value', '')});\n` + next()
+      return `${indent}api.worldState.set(String(${g('key', '')}), ${g('value', 1)});\n` + next()
     case 'entity.setPos':
       return `${indent}{ const _o = api.find(${eid('id')}); const _p = _v3(${g('position', [0, 0, 0])}); if (_o) _o.position.set(_p[0], _p[1], _p[2]); }\n` + next()
     case 'entity.setRot':
@@ -334,7 +357,7 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
       return `${indent}api.setActive(${eid('id')}, Boolean(${g('active', true)}));\n` + next()
     case 'entity.spawnPrefab': {
       const out = v('spawnedId')
-      return `${indent}const ${out} = ((id) => id ? api.spawnPrefab(id, _v3(${g('position', [0, 0, 0])})) : '')(String(${g('assetId', '')}));\n` + next()
+      return `${indent}${out} = ((id) => id ? api.spawnPrefab(id, _v3(${g('position', [0, 0, 0])})) : '')(String(${g('assetId', '')}));\n` + next()
     }
     case 'entity.destroy':
       return `${indent}api.destroy(${eid('id')});\n` + next()
@@ -470,14 +493,14 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
       const call = node.type === 'db.set'
         ? `api.db.set(${args}, ${g('path', '')}, ${value})`
         : `api.db.upsertRow(${args}, ${value})`
-      return `${indent}const ${v('ok')} = ${call};\n` + next()
+      return `${indent}${v('ok')} = ${call};\n` + next()
     }
     case 'db.delete':
-      return `${indent}const ${v('ok')} = api.db.delete(String(${g('db', '')}), String(${g('row', '')}), ${g('path', '')});\n` + next()
+      return `${indent}${v('ok')} = api.db.delete(String(${g('db', '')}), String(${g('row', '')}), ${g('path', '')});\n` + next()
     case 'db.removeRow':
-      return `${indent}const ${v('ok')} = api.db.removeRow(String(${g('db', '')}), String(${g('row', '')}));\n` + next()
+      return `${indent}${v('ok')} = api.db.removeRow(String(${g('db', '')}), String(${g('row', '')}));\n` + next()
     case 'db.reset':
-      return `${indent}const ${v('ok')} = api.db.reset(String(${g('db', '')}));\n` + next()
+      return `${indent}${v('ok')} = api.db.reset(String(${g('db', '')}));\n` + next()
     case 'quest.setStatus':
       return `${indent}api.dialogue.setQuestStatus(String(${g('questId', '')}), String(${g('status', 'active')}));\n` + next()
     case 'sequencer.play':
@@ -513,17 +536,17 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
     case 'net.disconnect':
       return `${indent}api.net.disconnect();\n` + next()
     case 'anim.setParam':
-      return `${indent}api.animation.setParam(${eid()}, String(${g('name', 'speed')}), ${g('value', 0)});\n` + next()
+      return `${indent}{ const name = String(${g('name', 'speed')}).trim(); if (name) api.animation.setParam(${eid('id')}, name, ${g('value', 0)}); }\n` + next()
     case 'anim.setTrigger':
-      return `${indent}api.animation.setTrigger(${eid()}, String(${g('name', 'jump')}));\n` + next()
+      return `${indent}{ const name = String(${g('name', 'jump')}).trim(); if (name) api.animation.setTrigger(${eid('id')}, name); }\n` + next()
     case 'anim.playState':
-      return `${indent}api.animation.playState(${eid()}, String(${g('state', 'Idle')}), Number(${g('blendTime', 0.2)}) || 0.2);\n` + next()
+      return `${indent}{ const state = String(${g('state', 'Idle')}).trim(); if (state) api.animation.playState(${eid('id')}, state, Number(${g('blendTime', 0.2)}) || 0); }\n` + next()
     case 'fx.setShader':
-      return `${indent}api.materials.setShader(${eid()}, String(${g('shader', '')}).trim() || null);\n` + next()
+      return `${indent}api.materials.setShader(${eid('id')}, String(${g('shader', '')}).trim() || null);\n` + next()
     case 'fx.setShaderUniform':
-      return `${indent}{ const _t = String(${g('target', 'self')}).trim(); api.materials.setShaderUniform(_t === "self" || !_t ? api.entity.id : _t, String(${g('name', 'u_speed')}), ${g('value', 1.0)}); }\n` + next()
+      return `${indent}{ const _t = String(${g('target', 'self')}).trim(); const name = String(${g('name', 'u_speed')}).trim(); if (name) api.materials.setShaderUniform(_eid(_t), name, ${g('value', 1.0)}); }\n` + next()
     case 'fx.setShaderColor':
-      return `${indent}{ const _t = String(${g('target', 'self')}).trim(); api.materials.setShaderUniform(_t === "self" || !_t ? api.entity.id : _t, String(${g('name', 'u_color')}), String(${g('color', '#38bdf8')})); }\n` + next()
+      return `${indent}{ const _t = String(${g('target', 'self')}).trim(); const name = String(${g('name', 'u_color')}).trim(); if (name) api.materials.setShaderUniform(_eid(_t), name, String(${g('color', '#38bdf8')}).trim()); }\n` + next()
     case 'light.setGlow':
       return `${indent}api.lights.setGlow(${eid()}, Number(${g('glow', 1.5)}) || 0, Number(${g('falloff', 1.2)}) || 1);\n` + next()
     case 'nav.setObstacle':
@@ -546,7 +569,7 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
 /** Ahead-of-time compile an Event Graph asset into a native ES module ScriptLifecycle (zero eval, CSP-safe). */
 export function compileEventGraphToScript(graph: EventGraphData, assetName: string): string {
   const nodes = new Map(graph.nodes.map((n) => [n.id, n]))
-  const counter = { n: 0 }
+  const counter = { n: 0, work: 0 }
 
   const makeCtx = (initialOutputs: [string, string][] = []): ScopeCtx => ({
     nodes,
@@ -556,13 +579,26 @@ export function compileEventGraphToScript(graph: EventGraphData, assetName: stri
     counter,
   })
 
+  const resultPins: Record<string, string> = {
+    'var.set': 'value', 'entity.spawnPrefab': 'spawnedId',
+    'db.set': 'ok', 'db.upsertRow': 'ok', 'db.delete': 'ok', 'db.removeRow': 'ok', 'db.reset': 'ok',
+  }
   const hasRandom = graph.nodes.some((node) => node.type === 'math.random')
   // Each event node gets its own execution scope; continuations capture that scope.
   const emitNode = (ctx: ScopeCtx, n: GraphNode, pin: string, indent: string) => {
-    const body = genFromPin(ctx, n.id, pin, hasRandom ? indent + '  ' : indent)
-    if (!hasRandom || !body) return body
+    const declarations: string[] = []
+    for (const node of graph.nodes) {
+      const output = resultPins[node.type]
+      if (!output) continue
+      const slot = '_out' + (++counter.n)
+      ctx.outVars.set(node.id + ':' + output, slot)
+      declarations.push('let ' + slot + ': any;')
+    }
+    if (hasRandom) declarations.push('const _draws = new Map<string, number>();')
+    const body = genFromPin(ctx, n.id, pin, declarations.length ? indent + '  ' : indent)
+    if (!declarations.length || !body) return body
     return `${indent}{
-${indent}  const _draws = new Map<string, number>();
+${indent}  ${declarations.join(' ')}
 ${body}${indent}}
 `
   }
@@ -670,7 +706,10 @@ ${hasRandom ? `  const _sampleOnce = (draws: Map<string, number>, id: string, ca
     if (!draws.has(id)) draws.set(id, calculate());
     return draws.get(id)!;
   };
-` : ''}  const _eid = (raw: any) => String(raw ?? '').trim() || api.entity.id;
+` : ''}  const _eid = (raw: any) => {
+    const id = String(raw ?? '').trim();
+    return !id || id === 'self' ? api.entity.id : id;
+  };
   const _v3 = (v: any): [number, number, number] => Array.isArray(v) && v.length >= 3 ? [Number(v[0])||0, Number(v[1])||0, Number(v[2])||0] : [0, 0, 0];
   const _print = (value: any) => {
     const line = '[EventGraph:' + api.entity.name + '] ' +
@@ -703,11 +742,16 @@ ${emitEvents('event.triggerExit', [['other', 'other']])}    },
     onPointerClick() {
 ${emitEvents('event.click')}    },
     onDestroy() {
-${emitEvents('event.destroy')}      _dead = true;
-      for (const t of _timers) window.clearTimeout(t);
-      _timers.clear();
-      for (const off of _unsubs) off();
-      _unsubs.length = 0;
+      if (_dead) return;
+      try {
+${emitEvents('event.destroy')}      } finally {
+        _dead = true;
+        for (const t of _timers) window.clearTimeout(t);
+        _timers.clear();
+        for (const off of _unsubs.splice(0)) {
+          try { off(); } catch (error) { console.error('Event Graph unsubscribe', error); }
+        }
+      }
     },
   };
 }
@@ -721,6 +765,11 @@ const aotNodeTypes = new Set([
   'var.get', 'var.set', 'vars.get', 'vars.set', 'worldState.get', 'worldState.set',
   'math.op', 'math.clamp', 'math.lerp', 'math.random', 'logic.compare', 'logic.bool', 'str.concat',
   'entity.findByName', 'entity.getPos', 'entity.setPos', 'entity.setRot', 'entity.setActive', 'entity.destroy', 'entity.spawnPrefab',
+  'steam.getUserName', 'net.getEntityVar', 'net.isHost', 'net.peerId', 'net.playerCount',
+  'input.gamepadAxis', 'input.gamepadButton', 'input.gamepadConnected',
+  'entity.hasTag', 'entity.getTags', 'entity.addTag', 'entity.removeTag',
+  'anim.getState', 'anim.setParam', 'anim.setTrigger', 'anim.playState',
+  'fx.setShader', 'fx.setShaderUniform', 'fx.setShaderColor',
   'physics.raycast', 'camera.info', 'camera.worldToScreen', 'camera.screenToRay', 'dialogue.start',
   'ui.getValue', 'ui.hasWidget', 'ui.isWidgetVisible', 'ui.current', 'ui.bindValue', 'ui.setColors',
   'ui.open', 'ui.close', 'ui.back', 'ui.setHtml', 'ui.setText', 'ui.setVisible',
@@ -740,8 +789,14 @@ export function nativizeProjectEventGraphs(project: Project, onFallback?: (asset
       onFallback?.(asset.name, unsupported)
       continue
     }
+    try {
+      asset.data = compileEventGraphToScript(graphData, asset.name)
+    } catch (error) {
+      if (!(error instanceof NeedsInterpreter)) throw error
+      onFallback?.(asset.name, [error.message])
+      continue
+    }
     asset.type = 'script'
-    asset.data = compileEventGraphToScript(graphData, asset.name)
     asset.name = asset.name.replace(/\.[^.]+$/, '') + '.nativized.ts'
     graphAssetIds.add(asset.id)
   }

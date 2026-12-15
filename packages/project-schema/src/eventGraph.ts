@@ -1855,6 +1855,7 @@ export const GRAPH_NODE_CATALOG: GraphNodeSpec[] = [
   },
   {
     type: 'steam.getUserName',
+    pure: true,
     title: 'Steam User Name',
     category: 'World & FX',
     inputs: [],
@@ -1912,6 +1913,7 @@ export const GRAPH_NODE_CATALOG: GraphNodeSpec[] = [
   },
   {
     type: 'net.getEntityVar',
+    pure: true,
     title: 'Net Get Entity Var',
     category: 'World & FX',
     inputs: [
@@ -1960,6 +1962,7 @@ export const GRAPH_NODE_CATALOG: GraphNodeSpec[] = [
   },
   {
     type: 'net.isHost',
+    pure: true,
     title: 'Net Is Host',
     category: 'World & FX',
     inputs: [],
@@ -1967,6 +1970,7 @@ export const GRAPH_NODE_CATALOG: GraphNodeSpec[] = [
   },
   {
     type: 'net.peerId',
+    pure: true,
     title: 'Net Peer ID',
     category: 'World & FX',
     inputs: [],
@@ -1974,6 +1978,7 @@ export const GRAPH_NODE_CATALOG: GraphNodeSpec[] = [
   },
   {
     type: 'net.playerCount',
+    pure: true,
     title: 'Net Player Count',
     category: 'World & FX',
     inputs: [],
@@ -1981,6 +1986,7 @@ export const GRAPH_NODE_CATALOG: GraphNodeSpec[] = [
   },
   {
     type: 'input.gamepadAxis',
+    pure: true,
     title: 'Gamepad Axis',
     category: 'Player & Input',
     inputs: [
@@ -1991,6 +1997,7 @@ export const GRAPH_NODE_CATALOG: GraphNodeSpec[] = [
   },
   {
     type: 'input.gamepadButton',
+    pure: true,
     title: 'Gamepad Button',
     category: 'Player & Input',
     inputs: [
@@ -2001,6 +2008,7 @@ export const GRAPH_NODE_CATALOG: GraphNodeSpec[] = [
   },
   {
     type: 'input.gamepadConnected',
+    pure: true,
     title: 'Gamepad Connected',
     category: 'Player & Input',
     inputs: [{ id: 'pad', label: 'Gamepad Index', type: 'number', defaultValue: 0 }],
@@ -2043,6 +2051,7 @@ export const GRAPH_NODE_CATALOG: GraphNodeSpec[] = [
   },
   {
     type: 'anim.getState',
+    pure: true,
     title: 'Anim Get State',
     category: 'Animation & AI',
     inputs: [{ id: 'id', label: 'Entity', type: 'entity', defaultValue: 'self' }],
