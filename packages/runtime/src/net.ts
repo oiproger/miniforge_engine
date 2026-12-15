@@ -71,7 +71,7 @@ function isLanAddress(url: string): boolean {
 }
 
 export interface NetPacket {
-  type: 'join' | 'welcome' | 'leave' | 'peer-list' | 'snapshot' | 'rpc' | 'world-state' | 'chat' | 'ping' | 'pong' | 'signal'
+  type: 'join' | 'welcome' | 'leave' | 'peer-list' | 'snapshot' | 'rpc' | 'world-state' | 'chat' | 'ping' | 'pong' | 'signal' | 'list-rooms' | 'room-list' | 'join-denied'
   from: string
   to?: string
   room?: string
@@ -102,6 +102,45 @@ export interface NetConnectOptions {
   name?: string
   simulatedLatencyMs?: number
   simulatedPacketLoss?: number
+  /** v3.2 Lobby QoL: capacity / password / discovery metadata for the room. */
+  lobby?: NetLobbyOptions
+}
+
+export interface NetLobbyOptions {
+  /** Human-readable room name shown in the server browser. */
+  name?: string
+  /** Capacity, enforced by the relay (WebSocket) or by the host (other modes). */
+  maxPlayers?: number
+  /** Optional room password; relay-enforced for WebSocket rooms. */
+  password?: string
+  /** Hidden rooms never appear in the public server browser. */
+  public?: boolean
+  /** Game identifier so the browser can filter foreign rooms. */
+  game?: string
+}
+
+export interface LobbyPlayer {
+  id: string
+  name: string
+  ready: boolean
+  isHost: boolean
+}
+
+export interface LobbyState {
+  room: string
+  name: string
+  maxPlayers: number
+  hasPassword: boolean
+  players: LobbyPlayer[]
+}
+
+export interface LobbyRoomInfo {
+  room: string
+  name: string
+  game: string
+  players: number
+  maxPlayers: number
+  hasPassword: boolean
 }
 
 type RpcHandler = (payload: any, senderPeerId: string) => void
@@ -139,9 +178,29 @@ export class NetManager {
   private generation = 0
   private reconnectTimer: number | null = null
   private delayed = new Set<number>()
+  // v3.2 Lobby QoL state: the host is authoritative, clients mirror its broadcasts.
+  private lobbyOpts: NetLobbyOptions | null = null
+  private lobbyReadyByPeer = new Map<string, boolean>()
+  private lobbyAuthed = new Set<string>()
+  private lobbySelfReady = false
+  private lobbyBound = false
+  private lobbyStateHandlers = new Set<(state: LobbyState) => void>()
+  private lobbyStartHandlers = new Set<() => void>()
+  private lobbyDeniedHandlers = new Set<(reason: string) => void>()
+  private lobbyAuthPending = false
+  private lobbyState: LobbyState | null = null
+  /** Room-join timestamp used for deterministic earliest-joiner host election. */
+  private selfSince = 0
+  /** Room creator reported by the relay (authoritative lobby host). */
+  private relayHostId = ''
+
+  /** window timers when available; globalThis keeps Node-side tests working. */
+  private timers(): Pick<typeof window, 'setTimeout' | 'clearTimeout' | 'setInterval' | 'clearInterval'> {
+    return typeof window !== 'undefined' ? window : (globalThis as unknown as typeof window)
+  }
 
   private defer(fn: () => void, ms: number) {
-    const timer = window.setTimeout(() => {
+    const timer = this.timers().setTimeout(() => {
       this.delayed.delete(timer)
       fn()
     }, ms)
@@ -149,7 +208,7 @@ export class NetManager {
   }
 
   private cancelDelayed() {
-    for (const timer of this.delayed) window.clearTimeout(timer)
+    for (const timer of this.delayed) this.timers().clearTimeout(timer)
     this.delayed.clear()
   }
 
@@ -163,6 +222,208 @@ export class NetManager {
 
   attachSteam(steamMgr: SteamManager) {
     this.steam = steamMgr
+  }
+
+  getLobbyState(): LobbyState | null {
+    return this.lobbyState
+  }
+
+  onLobbyState(handler: (state: LobbyState) => void): () => void {
+    this.lobbyStateHandlers.add(handler)
+    return () => this.lobbyStateHandlers.delete(handler)
+  }
+
+  onLobbyStart(handler: () => void): () => void {
+    this.lobbyStartHandlers.add(handler)
+    return () => this.lobbyStartHandlers.delete(handler)
+  }
+
+  onLobbyDenied(handler: (reason: string) => void): () => void {
+    this.lobbyDeniedHandlers.add(handler)
+    return () => this.lobbyDeniedHandlers.delete(handler)
+  }
+
+  /** Toggle this peer's Ready flag; the host rebroadcasts authoritative lobby state. */
+  setLobbyReady(ready: boolean) {
+    this.lobbySelfReady = Boolean(ready)
+    if (this.isHost) this.publishLobbyState()
+    else this.rpc('lobby:ready', this.lobbySelfReady, 'host')
+  }
+
+  /** Host-only: broadcast the start signal; the local handler fires via the 'all' RPC path. */
+  startLobbyGame(): boolean {
+    if (!this.connected || !this.isHost) return false
+    this.rpc('lobby:start', { room: this.room }, 'all')
+    return true
+  }
+
+  private handleLobbyStart() {
+    for (const fn of this.lobbyStartHandlers) fn()
+  }
+
+  private lobbyMeta() {
+    return this.lobbyOpts ? {
+      name: String(this.lobbyOpts.name || this.room).slice(0, 60),
+      maxPlayers: Math.max(2, Math.min(128, Number(this.lobbyOpts.maxPlayers) || 4)),
+      password: this.lobbyOpts.password || undefined,
+      public: this.lobbyOpts.public !== false,
+      game: String(this.lobbyOpts.game || '').slice(0, 60),
+    } : undefined
+  }
+
+  private buildLobbyState(): LobbyState {
+    const max = Math.max(2, Math.min(128, Number(this.lobbyOpts?.maxPlayers) || 4))
+    const players: LobbyPlayer[] = []
+    for (const p of this.peers.values()) {
+      players.push({ id: p.id, name: p.name, ready: p.id === this.peerId ? this.lobbySelfReady : Boolean(this.lobbyReadyByPeer.get(p.id)), isHost: p.isHost })
+    }
+    return {
+      room: this.room,
+      name: String(this.lobbyOpts?.name || this.room).slice(0, 60),
+      maxPlayers: max,
+      hasPassword: Boolean(this.lobbyOpts?.password),
+      players,
+    }
+  }
+
+  /** Host: publish authoritative lobby state to every peer (and locally). */
+  private publishLobbyState() {
+    if (!this.connected) return
+    this.lobbyState = this.buildLobbyState()
+    for (const fn of this.lobbyStateHandlers) fn(this.lobbyState)
+    this.rpc('lobby:state', this.lobbyState, 'others')
+  }
+
+  /** Wire lobby RPCs once per manager instance; safe across reconnects. */
+  private bindLobby() {
+    if (this.lobbyBound) return
+    this.lobbyBound = true
+    this.onPeerJoin((pid) => {
+      this.lobbyReadyByPeer.delete(pid)
+      if (this.isHost && this.connected) {
+        const capacity = Math.max(2, Math.min(128, Number(this.lobbyOpts?.maxPlayers) || 4))
+        // Relay already enforces both for WebSocket rooms; these guards cover
+        // BroadcastChannel, LAN and Steam rooms where the host is the gate.
+        const rosterFull = this.peers.size > capacity
+        const needsAuth = Boolean(this.lobbyOpts?.password) && !this.lobbyAuthed.has(pid)
+        if (rosterFull) {
+          this.rpc('lobby:denied', { reason: 'full' }, pid)
+          return
+        }
+        if (needsAuth) {
+          this.rpc('lobby:auth-request', { room: this.room }, pid)
+          return
+        }
+        this.publishLobbyState()
+      }
+    })
+    this.onPeerLeave((pid) => {
+      this.lobbyReadyByPeer.delete(pid)
+      this.lobbyAuthed.delete(pid)
+      if (this.isHost && this.connected && this.lobbyOpts) this.publishLobbyState()
+    })
+    this.onRpc('lobby:state', (state, sender) => {
+      if (this.isHost || !state || typeof state !== 'object' || !Array.isArray(state.players)) return
+      if (sender !== this.hostPeerId()) return
+      const clean: LobbyState = {
+        room: String(state.room || this.room),
+        name: String(state.name || this.room).slice(0, 60),
+        maxPlayers: Math.max(2, Math.min(128, Number(state.maxPlayers) || 4)),
+        hasPassword: Boolean(state.hasPassword),
+        players: state.players.slice(0, 64).map((p: any) => ({
+          id: String(p?.id || '').slice(0, 100),
+          name: String(p?.name || p?.id || '').slice(0, 60),
+          ready: Boolean(p?.ready),
+          isHost: Boolean(p?.isHost),
+        })).filter((p: LobbyPlayer) => p.id),
+      }
+      this.lobbyState = clean
+      for (const fn of this.lobbyStateHandlers) fn(clean)
+    })
+    this.onRpc('lobby:ready', (ready, sender) => {
+      if (!this.isHost || !sender) return
+      this.lobbyReadyByPeer.set(sender, Boolean(ready))
+      this.publishLobbyState()
+    })
+    this.onRpc('lobby:start', () => this.handleLobbyStart())
+    this.onRpc('lobby:auth-request', () => {
+      // Only answer when we carry the password the room was joined with.
+      if (!this.lobbyAuthPending && this.lobbyOpts?.password) {
+        this.lobbyAuthPending = true
+        this.rpc('lobby:auth', { password: this.lobbyOpts.password }, 'host')
+      }
+    })
+    this.onRpc('lobby:auth', (data, sender) => {
+      if (!this.isHost || !sender || this.lobbyAuthed.has(sender)) return
+      const supplied = typeof data?.password === 'string' ? data.password : ''
+      if (this.lobbyOpts?.password && supplied === this.lobbyOpts.password) {
+        this.lobbyAuthed.add(sender)
+        this.publishLobbyState()
+      } else {
+        this.rpc('lobby:denied', { reason: 'password' }, sender)
+      }
+    })
+    this.onRpc('lobby:denied', (data) => {
+      const reason = data?.reason === 'full' ? 'full' : 'password'
+      this.lastError = reason === 'full' ? `Room "${this.room}" is full` : 'Wrong room password'
+      for (const fn of this.lobbyDeniedHandlers) fn(reason)
+      this.disconnect()
+    })
+  }
+
+  private hostPeerId(): string {
+    return [...this.peers.values()].find((p) => p.isHost)?.id || this.peerId
+  }
+
+  private initLobby() {
+    this.bindLobby()
+    this.lobbyAuthed.clear()
+    this.lobbyReadyByPeer.clear()
+    this.lobbyAuthPending = false
+    if (this.lobbyOpts) this.publishLobbyState()
+  }
+
+  /** Query a relay's public room list without joining (v3.2 server browser). */
+  async listRooms(url: string, timeoutMs = 1800): Promise<LobbyRoomInfo[]> {
+    const clean = String(url || '').trim()
+    if (!clean || typeof WebSocket === 'undefined') return []
+    return await new Promise((resolve) => {
+      let ws: WebSocket | null = null
+      let settled = false
+      const finish = (rooms: LobbyRoomInfo[]) => {
+        if (settled) return
+        settled = true
+        try { ws?.close() } catch {}
+        resolve(rooms)
+      }
+      const timer = this.timers().setTimeout(() => finish([]), Math.max(200, timeoutMs))
+      try {
+        ws = new WebSocket(clean)
+      } catch {
+        this.timers().clearTimeout(timer)
+        finish([])
+        return
+      }
+      ws.onopen = () => {
+        try { ws!.send(JSON.stringify({ type: 'list-rooms', from: 'browser-' + Math.random().toString(36).slice(2, 8), room: '', ts: Date.now() })) } catch { this.timers().clearTimeout(timer); finish([]) }
+      }
+      ws.onmessage = (ev) => {
+        try {
+          const pkt = JSON.parse(String(ev.data)) as NetPacket
+          if (pkt?.type !== 'room-list' || pkt.from !== 'server' || !Array.isArray(pkt.payload?.rooms)) return
+          this.timers().clearTimeout(timer)
+          finish(pkt.payload.rooms.slice(0, 128).map((r: any) => ({
+            room: String(r?.room || '').slice(0, 80),
+            name: String(r?.name || r?.room || '').slice(0, 60),
+            game: String(r?.game || '').slice(0, 60),
+            players: Math.max(0, Math.min(512, Number(r?.players) || 0)),
+            maxPlayers: Math.max(1, Math.min(512, Number(r?.maxPlayers) || 32)),
+            hasPassword: Boolean(r?.hasPassword),
+          })).filter((r: LobbyRoomInfo) => r.room))
+        } catch {}
+      }
+      ws.onerror = () => { this.timers().clearTimeout(timer); finish([]) }
+    })
   }
 
   getPeers(): NetPeer[] {
@@ -267,6 +528,11 @@ export class NetManager {
     this.mode = opts.mode || this.mode || 'client-server-ws'
     this.room = (opts.room || this.room || 'lobby-1').trim()
     this.peerName = opts.name || `Player-${this.peerId.slice(-4)}`
+    this.lobbyOpts = opts.lobby || null
+    this.lobbySelfReady = false
+    // Microsecond room-join stamp: two peers may connect within the same
+    // millisecond, and the earliest-joiner host election must stay deterministic.
+    this.selfSince = Math.round((performance.timeOrigin + performance.now()) * 1000)
     if (opts.simulatedLatencyMs !== undefined) this.simulatedLatencyMs = opts.simulatedLatencyMs
     if (opts.simulatedPacketLoss !== undefined) this.simulatedPacketLoss = opts.simulatedPacketLoss
 
@@ -276,7 +542,7 @@ export class NetManager {
       name: this.peerName,
       isHost: true,
       rttMs: 0,
-      joinedAt: Date.now(),
+      joinedAt: this.selfSince,
     })
 
     if (this.mode === 'steam-p2p') {
@@ -292,6 +558,7 @@ export class NetManager {
 
     this.manualDisconnect = false
     this.reconnectAttempts = 0
+    this.relayHostId = ''
     const url = (opts.url || '').trim()
     this.activeUrl = url
     this.authToken = opts.token || ''
@@ -326,7 +593,16 @@ export class NetManager {
           const lobbies = await steam.listLobbies()
           if (generation !== this.generation) return false
           const existing = lobbies.find(l => l.id === lobbyIdOrName || l.name === lobbyIdOrName)
-          lobby = existing ? await steam.joinLobby(existing.id) : await steam.createLobby({ name: lobbyIdOrName })
+          // v3.2 Lobby QoL: carry capacity + discovery metadata into the Steam lobby data.
+          lobby = existing ? await steam.joinLobby(existing.id) : await steam.createLobby({
+            name: lobbyIdOrName,
+            maxMembers: this.lobbyOpts?.maxPlayers,
+            data: {
+              game: this.lobbyOpts?.game || '',
+              public: this.lobbyOpts?.public !== false ? '1' : '0',
+              ...(this.lobbyOpts?.password ? { pwProtected: '1' } : {}),
+            },
+          })
         }
       }
       if (generation !== this.generation) return false
@@ -335,7 +611,7 @@ export class NetManager {
       this.peerName = user.name
       this.room = lobby.id
       this.peers.clear()
-      this.peers.set(this.peerId, { id: this.peerId, name: this.peerName, isHost: true, rttMs: 0, joinedAt: Date.now() })
+      this.peers.set(this.peerId, { id: this.peerId, name: this.peerName, isHost: true, rttMs: 0, joinedAt: this.selfSince })
       this.connected = true
       this.recomputeHost()
       this.unsubSteamLobby = steam.onLobbyChanged((updated) => {
@@ -363,8 +639,9 @@ export class NetManager {
         if (!pkt || typeof pkt !== 'object') return
         this.deliverIncoming({ ...pkt, from: fromSteamId } as NetPacket)
       })
-      this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName } })
+      this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, since: this.selfSince } })
       this.startPingLoop()
+      this.initLobby()
       return true
     } catch (err) {
       if (generation !== this.generation) return false
@@ -404,16 +681,17 @@ export class NetManager {
     this.connected = Boolean(this.bc || this.useParentBridge)
     if (!this.connected) { this.lastError = 'BroadcastChannel is not supported'; return Promise.resolve(false) }
     this.isHost = true
-    this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName } })
+    this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, since: this.selfSince } })
     // Re-announce join once after 350ms so a slightly slower second iframe/tab always sees us
     if (typeof window !== 'undefined') {
       this.defer(() => {
         if (this.connected && !this.ws) {
-          this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName } })
+          this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, since: this.selfSince } })
         }
       }, 350)
     }
     this.startPingLoop()
+    this.initLobby()
     return Promise.resolve(true)
   }
 
@@ -433,7 +711,7 @@ export class NetManager {
         return
       }
       this.ws = ws
-      const timeout = window.setTimeout(() => {
+      const timeout = this.timers().setTimeout(() => {
         if (!accepted && this.ws === ws) {
           this.lastError = `WebSocket room join timed out: ${url}`
           try { ws.close() } catch {}
@@ -445,7 +723,7 @@ export class NetManager {
         opened = true
         // A WebSocket TCP upgrade is not a successful room join. Wait for the
         // server's authoritative roster, so invalid rooms/tokens return false.
-        const pkt: NetPacket = { type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, webrtc: enableWebRTC, token: this.authToken } }
+        const pkt: NetPacket = { type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, webrtc: enableWebRTC, token: this.authToken, password: this.lobbyOpts?.password || undefined, lobby: this.lobbyMeta() } }
         try { ws.send(JSON.stringify(pkt)); this.txPackets++ }
         catch (err) { this.lastError = `Failed to send room join: ${String(err)}`; ws.close(); done(false) }
       }
@@ -454,6 +732,18 @@ export class NetManager {
         try {
           const pkt = JSON.parse(String(ev.data)) as NetPacket
           if (!accepted) {
+            // The relay denies lobby joins for capacity/password before any roster.
+            if (pkt?.type === 'join-denied' && pkt.from === 'server') {
+              this.lastError = pkt.payload?.reason === 'full'
+                ? `Room "${this.room}" is full`
+                : pkt.payload?.reason === 'password'
+                  ? 'Wrong room password'
+                  : 'Room join denied'
+              this.timers().clearTimeout(timeout)
+              try { ws.close() } catch {}
+              done(false)
+              return
+            }
             const ids = pkt?.payload?.peers
             if (pkt?.type !== 'peer-list' || pkt.from !== 'server' || pkt.room !== this.room || !Array.isArray(ids) || !ids.includes(this.peerId)) return
             accepted = true
@@ -462,18 +752,19 @@ export class NetManager {
             this.reconnectAttempts = 0
             this.peers.clear()
             this.peers.set(this.peerId, { id: this.peerId, name: this.peerName, isHost: true, rttMs: 0, joinedAt: Date.now() })
-            window.clearTimeout(timeout)
+            this.timers().clearTimeout(timeout)
             this.startPingLoop()
+            this.initLobby()
             done(true)
           }
           if (pkt && pkt.from !== this.peerId) this.deliverIncoming(pkt)
         } catch { this.droppedPackets++ }
       }
       ws.onerror = () => {
-        if (this.ws !== ws) { window.clearTimeout(timeout); done(false); return }
+        if (this.ws !== ws) { this.timers().clearTimeout(timeout); done(false); return }
         if (!accepted) {
           this.lastError = `WebSocket connection or room join failed: ${url}`
-          window.clearTimeout(timeout)
+          this.timers().clearTimeout(timeout)
           if (this.ws === ws) this.ws = null
           done(false)
           try { ws.close() } catch {}
@@ -481,12 +772,12 @@ export class NetManager {
         // onclose handles retries only for previously established connections.
       }
       ws.onclose = () => {
-        window.clearTimeout(timeout)
+        this.timers().clearTimeout(timeout)
         if (this.ws !== ws) { done(false); return }
         this.ws = null
         this.cancelDelayed()
         this.connected = false
-        if (this.pingTimer !== null) { window.clearInterval(this.pingTimer); this.pingTimer = null }
+        if (this.pingTimer !== null) { this.timers().clearInterval(this.pingTimer); this.pingTimer = null }
         for (const entry of this.rtcPeers.values()) { try { entry.dc?.close(); entry.pc.close() } catch {} }
         this.rtcPeers.clear()
         for (const pid of [...this.peers.keys()]) if (pid !== this.peerId) {
@@ -506,7 +797,7 @@ export class NetManager {
     const attempt = ++this.reconnectAttempts
     const delay = Math.min(8000, 450 * 2 ** (attempt - 1))
     const generation = this.generation
-    this.reconnectTimer = window.setTimeout(() => {
+    this.reconnectTimer = this.timers().setTimeout(() => {
       this.reconnectTimer = null
       if (generation !== this.generation || this.manualDisconnect || this.connected) return
       void this.connectWebSocket(this.activeUrl, enableWebRTC).then(ok => {
@@ -516,8 +807,8 @@ export class NetManager {
   }
 
   private startPingLoop() {
-    if (this.pingTimer) window.clearInterval(this.pingTimer)
-    this.pingTimer = window.setInterval(() => {
+    if (this.pingTimer) this.timers().clearInterval(this.pingTimer)
+    this.pingTimer = this.timers().setInterval(() => {
       if (!this.connected) return
       this.sendRaw({ type: 'ping', from: this.peerId, room: this.room, ts: performance.now() })
     }, 2000)
@@ -586,7 +877,7 @@ export class NetManager {
             name: pkt.payload?.name || pkt.from,
             isHost: false,
             rttMs: 0,
-            joinedAt: Date.now(),
+            joinedAt: Number.isFinite(pkt.payload?.since) ? Number(pkt.payload.since) : Date.now(),
           })
           // Deterministic host election: lexicographically smallest peerId is host
           this.recomputeHost()
@@ -597,7 +888,7 @@ export class NetManager {
             to: pkt.from,
             room: this.room,
             ts: Date.now(),
-            payload: { name: this.peerName, isHost: this.isHost },
+            payload: { name: this.peerName, isHost: this.isHost, since: this.selfSince },
           })
           if (this.mode === 'p2p-webrtc' && this.peerId < pkt.from) {
             void this.initiateWebRTC(pkt.from).catch(error => this.rtcError(pkt.from, error))
@@ -612,7 +903,7 @@ export class NetManager {
             name: pkt.payload?.name || pkt.from,
             isHost: Boolean(pkt.payload?.isHost),
             rttMs: 0,
-            joinedAt: Date.now(),
+            joinedAt: Number.isFinite(pkt.payload?.since) ? Number(pkt.payload.since) : Date.now(),
           })
           this.recomputeHost()
           if (isNew) for (const fn of this.joinHandlers) fn(pkt.from)
@@ -630,14 +921,17 @@ export class NetManager {
         case 'peer-list': {
           // Only the trusted relay can publish authoritative room membership.
           if (pkt.from !== 'server' || !this.ws) break
+          // The relay reports the room creator; it stays the lobby host.
+          if (typeof pkt.payload?.hostId === 'string' && pkt.payload.hostId) this.relayHostId = pkt.payload.hostId.slice(0, 100)
           const ids: string[] = Array.isArray(pkt.payload?.peers) ? pkt.payload.peers.filter((id: unknown) => typeof id === 'string') : []
-          const members: { id: string; name: string }[] = Array.isArray(pkt.payload?.members) ? pkt.payload.members : []
+          const members: { id: string; name: string; since?: number }[] = Array.isArray(pkt.payload?.members) ? pkt.payload.members : []
           const joined: string[] = []
           for (const id of ids) {
             if (id === this.peerId) continue
-            const name = members.find(m => m?.id === id)?.name || id
+            const member = members.find(m => m?.id === id)
+            const name = member?.name || id
             const isNew = !this.peers.has(id)
-            this.peers.set(id, { id, name, isHost: false, rttMs: 0, joinedAt: this.peers.get(id)?.joinedAt || Date.now() })
+            this.peers.set(id, { id, name, isHost: false, rttMs: 0, joinedAt: Number.isFinite(member?.since) ? Number(member!.since) : (this.peers.get(id)?.joinedAt || Date.now()) })
             if (isNew) joined.push(id)
             if (isNew && this.mode === 'p2p-webrtc' && this.peerId < id) void this.initiateWebRTC(id).catch(error => this.rtcError(id, error))
           }
@@ -710,8 +1004,11 @@ export class NetManager {
 
   private recomputeHost() {
     const lobbyOwner = this.mode === 'steam-p2p' ? this.steam?.currentLobby?.ownerId : undefined
-    const ids = [...this.peers.keys()].sort()
-    const hostId = lobbyOwner || ids[0] || this.peerId
+    // Earliest joiner wins the lobby; the relay-reported room creator always
+    // outranks election so the host keeps capacity/password authority.
+    const ordered = [...this.peers.values()].sort((a, b) => (a.joinedAt - b.joinedAt) || (a.id < b.id ? -1 : 1))
+    const creator = this.relayHostId && this.peers.has(this.relayHostId) ? this.relayHostId : ''
+    const hostId = lobbyOwner || creator || ordered[0]?.id || this.peerId
     this.isHost = hostId === this.peerId
     for (const p of this.peers.values()) p.isHost = p.id === hostId
   }
@@ -831,7 +1128,7 @@ export class NetManager {
   disconnect() {
     ++this.generation
     this.cancelDelayed()
-    if (this.reconnectTimer !== null) { window.clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
+    if (this.reconnectTimer !== null) { this.timers().clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
     if (this.connected) {
       try { this.sendRaw({ type: 'leave', from: this.peerId, room: this.room, ts: Date.now() }) } catch {}
     }
@@ -842,7 +1139,7 @@ export class NetManager {
     }
     this.useParentBridge = false
     if (this.pingTimer) {
-      window.clearInterval(this.pingTimer)
+      this.timers().clearInterval(this.pingTimer)
       this.pingTimer = null
     }
     this.unsubSteamLobby?.()
@@ -865,6 +1162,11 @@ export class NetManager {
     }
     this.rtcPeers.clear()
     this.peers.clear()
+    this.lobbyState = null
+    this.lobbyReadyByPeer.clear()
+    this.lobbyAuthed.clear()
+    this.lobbySelfReady = false
+    this.lobbyAuthPending = false
     this.connected = false
     this.reconnectAttempts = 0
   }
