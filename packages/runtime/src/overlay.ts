@@ -3,6 +3,7 @@ import type { Project, UIElement } from '../../project-schema/src'
 import { anchorStyle } from '../../project-schema/src/screens'
 import type { GameAPI } from './types'
 import type { Input } from './input'
+import type { LobbyRoomInfo, LobbyState, MultiplayerMode, NetManager } from './net'
 
 export type Phase = 'menu' | 'playing' | 'paused' | 'results'
 export const HTML_WIDGET_GAME_ACTIONS = ['open', 'close', 'back', 'play', 'pause', 'retry'] as const
@@ -132,6 +133,8 @@ export class Overlay {
   private stats = document.createElement('small')
   private pad = document.createElement('div')
   private stick = document.createElement('i')
+  /** v3.2 Lobby QoL: built-in server browser / Create-Join-Ready-Start widget. */
+  lobby: LobbyWidget | null = null
   private windows: string[] = []
   private phase?: Phase
   private snapshot?: { score: number; time: number; best: number; lang: string; mode: boolean }
@@ -178,8 +181,8 @@ export class Overlay {
     this.host.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:2'
     const style = document.createElement('style')
     style.textContent = `
-[data-ui-id][hidden]{display:none!important}
-:host{color:#fff;font:600 15px system-ui,sans-serif}*{box-sizing:border-box}section{pointer-events:auto;position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;text-align:center;background:linear-gradient(180deg,#12272242,#071d218c);padding:20px}section[hidden],header[hidden],.pad[hidden]{display:none}h1{font-size:clamp(28px,6vw,64px);letter-spacing:-.055em;text-shadow:0 2px 24px #182114;margin:0}p{margin:0 0 6px;text-shadow:0 1px 4px #122}button{border:0;cursor:pointer;pointer-events:auto;font:inherit;border-radius:9px;padding:10px 18px;color:#15291b;background:#c3f48a}button:focus-visible{outline:3px solid white}section button+button,header button{background:#22332fe8;color:white}header{position:absolute;top:14px;left:14px;right:14px;display:flex;align-items:center;gap:10px}output{background:#182922d9;color:#ebffbd;border-radius:7px;padding:8px 12px;font-variant-numeric:tabular-nums}header button{margin-left:auto}.pad{display:none;position:absolute;bottom:22px;left:22px;border:1px solid #ffffff80;background:#253b3277;width:100px;height:100px;border-radius:50%;touch-action:none;pointer-events:auto;place-items:center}.pad i{width:40px;height:40px;border-radius:50%;background:#eaffdacc}@media(pointer:coarse){.pad{display:grid}}small{position:absolute;bottom:8px;right:8px;padding:3px 6px;color:white;background:#101c22ad;font:11px monospace}small:empty{display:none}.inventory-entry{padding:6px 8px;border-radius:6px;background:#101b22cc;pointer-events:auto;cursor:pointer}.inventory-entry:hover{background:#1d303ce6}
+[data-ui-id]idden]{display:none!important}
+:host{color:#fff;font:600 15px system-ui,sans-serif}*{box-sizing:border-box}section{pointer-events:auto;position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;text-align:center;background:linear-gradient(180deg,#12272242,#071d218c);padding:20px}sectionidden],headeridden],.padidden]{display:none}h1{font-size:clamp(28px,6vw,64px);letter-spacing:-.055em;text-shadow:0 2px 24px #182114;margin:0}p{margin:0 0 6px;text-shadow:0 1px 4px #122}button{border:0;cursor:pointer;pointer-events:auto;font:inherit;border-radius:9px;padding:10px 18px;color:#15291b;background:#c3f48a}button:focus-visible{outline:3px solid white}section button+button,header button{background:#22332fe8;color:white}header{position:absolute;top:14px;left:14px;right:14px;display:flex;align-items:center;gap:10px}output{background:#182922d9;color:#ebffbd;border-radius:7px;padding:8px 12px;font-variant-numeric:tabular-nums}header button{margin-left:auto}.pad{display:none;position:absolute;bottom:22px;left:22px;border:1px solid #ffffff80;background:#253b3277;width:100px;height:100px;border-radius:50%;touch-action:none;pointer-events:auto;place-items:center}.pad i{width:40px;height:40px;border-radius:50%;background:#eaffdacc}@media(pointer:coarse){.pad{display:grid}}small{position:absolute;bottom:8px;right:8px;padding:3px 6px;color:white;background:#101c22ad;font:11px monospace}small:empty{display:none}.inventory-entry{padding:6px 8px;border-radius:6px;background:#101b22cc;pointer-events:auto;cursor:pointer}.inventory-entry:hover{background:#1d303ce6}
 `
     this.custom.className = 'custom'
     this.custom.style.cssText = 'position:absolute;inset:0'
@@ -767,7 +770,7 @@ export class Overlay {
   }
   get(id: string) {
     const widget = this.labels.get(id)
-    return widget && !widget.closest('[hidden]') ? widget : this.mounted.get(id)?.root
+    return widget && !widget.closest('idden]') ? widget : this.mounted.get(id)?.root
   }
   setBlur(id: string, blurPx: number) {
     const el = this.get(id)
@@ -782,6 +785,11 @@ export class Overlay {
   }
   performance(text: string) {
     this.stats.textContent = text
+  }
+  /** Wire the built-in lobby widget to a NetManager (idempotent; re-attach updates hooks). */
+  attachLobby(net: NetManager, hooks: LobbyWidgetHooks = {}) {
+    if (!this.lobby) this.lobby = new LobbyWidget(this.shadow)
+    this.lobby.attach(net, hooks)
   }
   private sendWidgetEvent(id: string, name: string, data?: unknown): boolean {
     const frame = this.htmlFrames.get(id)?.contentWindow
@@ -800,6 +808,436 @@ export class Overlay {
     window.removeEventListener('message', this.onHtmlMessage)
     for (const id of [...this.mounted.keys()]) this.unmount(id)
     this.input.releaseVirtual()
+    this.lobby?.dispose()
     this.host.remove()
+  }
+}
+
+export interface LobbyWidgetHooks {
+  /** Extra room source rendered above relay rooms (e.g. Steam lobby discovery). */
+  listSteamRooms?: () => Promise<LobbyRoomInfo[]>
+}
+
+interface LobbyOpenConfig {
+  mode: MultiplayerMode
+  url: string
+  room: string
+  maxPlayers: number
+  isPublic: boolean
+  game: string
+  roomName: string
+}
+
+const LOBBY_CSS = `
+.mf-lobby{position:absolute;inset:0;pointer-events:auto;z-index:6;overflow:auto;background:linear-gradient(180deg,#0b1a20ee,#071d21f2);display:grid;place-content:start center;gap:10px;padding:26px 18px;text-align:left;font:500 14px system-ui,sans-serif}
+.mf-lobby[data-hidden=true]{display:none}
+.mf-lobby h2{margin:0;font-size:20px;letter-spacing:-.02em}
+.mf-lobby .mf-lobby-sub{color:#9fc7bd;font-size:12px;margin:-6px 0 2px}
+.mf-lobby-card{background:#122a2ecc;border:1px solid #ffffff1f;border-radius:12px;padding:12px;display:grid;gap:8px;min-width:min(480px,92vw)}
+.mf-lobby-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mf-lobby-row label{font-size:11px;color:#9fc7bd;min-width:86px}
+.mf-lobby input[type=text],.mf-lobby input[type=password],.mf-lobby input[type=number]{flex:1;min-width:90px;background:#0a191f;color:#eafff5;border:1px solid #ffffff2b;border-radius:7px;padding:7px 9px;font:inherit}
+.mf-lobby input[type=checkbox]{width:16px;height:16px;accent-color:#c3f48a}
+.mf-lobby-room{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;background:#0a191fcc;border:1px solid #ffffff14}
+.mf-lobby-room strong{color:#eafff5}
+.mf-lobby-room .mf-lobby-meta{color:#8fb8ad;font-size:11px;margin-left:auto;text-align:right}
+.mf-lobby-players{display:grid;gap:4px}
+.mf-lobby-player{display:flex;gap:8px;align-items:center;padding:6px 9px;border-radius:7px;background:#0a191fcc;border:1px solid #ffffff12}
+.mf-lobby-status{color:#9fc7bd;font-size:12px;min-height:16px}
+.mf-lobby-status[data-error=true]{color:#ff9d8f}
+.mf-lobby-actions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+.mf-lobby button{pointer-events:auto;font:inherit;cursor:pointer;border:0;border-radius:8px;padding:8px 14px;background:#c3f48a;color:#15291b;font-weight:600}
+.mf-lobby button.ghost{background:#22332fe8;color:#eafff5}
+.mf-lobby button.danger{background:#4a2222e8;color:#ffd7cf}
+.mf-lobby button[data-lock]{opacity:.55;cursor:default}
+.mf-lobby .mf-lobby-empty{color:#8fb8ad;font-size:12px;font-style:italic}
+`
+
+/**
+ * Built-in Lobby / Server Browser (v3.2 Multiplayer Lobby QoL).
+ * Server browser with Create / Join / Ready / Start, room passwords and
+ * maxPlayers slot limits. Works over WebSocket relays (server-side enforcement),
+ * Steam P2P and BroadcastChannel preview (host-enforced via lobby RPCs).
+ */
+export class LobbyWidget {
+  private root = document.createElement('section')
+  private net: NetManager | null = null
+  private hooks: LobbyWidgetHooks = {}
+  private cfg: LobbyOpenConfig | null = null
+  private view: 'browse' | 'room' = 'browse'
+  private rooms: LobbyRoomInfo[] = []
+  private status = ''
+  private statusError = false
+  private loading = false
+  private unsubs: Array<() => void> = []
+  private draft = { name: '', maxPlayers: 4, password: '', isPublic: true }
+
+  constructor(shadow: ShadowRoot) {
+    this.root.className = 'mf-lobby'
+    this.root.dataset.hidden = 'true'
+    const style = document.createElement('style')
+    style.textContent = LOBBY_CSS
+    shadow.append(style, this.root)
+  }
+
+  attach(net: NetManager, hooks: LobbyWidgetHooks = {}) {
+    this.net = net
+    this.hooks = hooks
+  }
+
+  get isOpen() {
+    return this.root.dataset.hidden !== 'true'
+  }
+
+  open(cfg: LobbyOpenConfig) {
+    if (!this.net) return
+    this.cfg = {
+      ...cfg,
+      room: String(cfg.room || 'lobby-1').trim() || 'lobby-1',
+      url: String(cfg.url || '').trim(),
+      maxPlayers: Math.max(2, Math.min(32, Number(cfg.maxPlayers) || 4)),
+      roomName: String(cfg.roomName || cfg.room || 'Room').trim() || 'Room',
+    }
+    this.draft = {
+      name: this.cfg.roomName,
+      maxPlayers: this.cfg.maxPlayers,
+      password: '',
+      isPublic: this.cfg.isPublic,
+    }
+    this.unwire()
+    this.unsubs.push(
+      this.net.onLobbyState(() => this.render()),
+      this.net.onLobbyStart(() => {
+        this.close()
+        this.status = ''
+        this.statusError = false
+      }),
+      this.net.onLobbyDenied((reason) => {
+        this.view = 'browse'
+        this.status = reason === 'full' ? 'Room is full' : 'Wrong room password'
+        this.statusError = true
+        this.render()
+      }),
+    )
+    this.root.dataset.hidden = 'false'
+    this.view = this.net.getLobbyState() ? 'room' : 'browse'
+    this.status = ''
+    this.statusError = false
+    this.render()
+    void this.refreshRooms()
+  }
+
+  close() {
+    this.root.dataset.hidden = 'true'
+    this.unwire()
+    this.render()
+  }
+
+  dispose() {
+    this.unwire()
+    try { this.root.remove() } catch {}
+  }
+
+  private unwire() {
+    for (const off of this.unsubs) off()
+    this.unsubs = []
+  }
+
+  private connectLobby(room: string, password?: string) {
+    if (!this.net || !this.cfg) return
+    const mode: MultiplayerMode = this.cfg.mode === 'singleplayer' || this.cfg.mode === 'local-splitscreen' ? 'client-server-ws' : this.cfg.mode
+    this.status = 'Connecting…'
+    this.statusError = false
+    this.render()
+    void this.net.connect({
+      mode,
+      room,
+      url: this.cfg.url || 'local',
+      lobby: {
+        name: this.draft.name || room,
+        maxPlayers: this.draft.maxPlayers,
+        password: password || undefined,
+        public: this.draft.isPublic,
+        game: this.cfg.game,
+      },
+    }).then((ok) => {
+      if (ok) {
+        this.view = 'room'
+        this.status = ''
+        this.statusError = false
+      } else {
+        this.view = 'browse'
+        this.status = this.net!.lastError || 'Connection failed'
+        this.statusError = true
+      }
+      this.render()
+    })
+  }
+
+  private async refreshRooms() {
+    if (!this.net || !this.cfg || this.loading) return
+    this.loading = true
+    this.status = 'Searching rooms…'
+    this.statusError = false
+    this.render()
+    try {
+      if (this.cfg.mode === 'steam-p2p' && this.hooks.listSteamRooms) {
+        this.rooms = await this.hooks.listSteamRooms()
+      } else if (this.cfg.url) {
+        this.rooms = await this.net.listRooms(this.cfg.url)
+      } else {
+        const lan = await this.net.discoverLan(1400)
+        this.rooms = lan.map((g) => ({
+          room: g.room,
+          name: g.gameName || g.room,
+          game: g.gameName,
+          players: g.players,
+          maxPlayers: this.cfg!.maxPlayers,
+          hasPassword: false,
+        }))
+      }
+      this.status = this.rooms.length ? '' : 'No rooms found — create one!'
+      this.statusError = false
+    } catch {
+      this.rooms = []
+      this.status = 'Room discovery failed'
+      this.statusError = true
+    } finally {
+      this.loading = false
+      this.render()
+    }
+  }
+
+  private render() {
+    const root = this.root
+    root.textContent = ''
+    if (root.dataset.hidden === 'true' || !this.net || !this.cfg) return
+    const h2 = document.createElement('h2')
+    h2.textContent = this.view === 'room' ? 'Lobby' : 'Multiplayer'
+    root.append(h2)
+    const sub = document.createElement('div')
+    sub.className = 'mf-lobby-sub'
+    sub.textContent = this.view === 'room'
+      ? 'Ready up and let the host launch the match.'
+      : 'Browse public rooms or create your own.'
+    root.append(sub)
+    const status = document.createElement('div')
+    status.className = 'mf-lobby-status'
+    status.textContent = this.status
+    status.dataset.error = String(this.statusError)
+    root.append(status)
+    if (this.view === 'browse') this.renderBrowse(root)
+    else this.renderRoom(root)
+  }
+
+  private renderBrowse(root: HTMLElement) {
+    const card = document.createElement('div')
+    card.className = 'mf-lobby-card'
+    const list = document.createElement('div')
+    list.style.cssText = 'display:grid;gap:6px;max-height:220px;overflow:auto'
+    if (!this.rooms.length && !this.loading) {
+      const empty = document.createElement('div')
+      empty.className = 'mf-lobby-empty'
+      empty.textContent = this.status || 'No public rooms yet.'
+      list.append(empty)
+    }
+    for (const room of this.rooms.slice(0, 64)) {
+      const row = document.createElement('div')
+      row.className = 'mf-lobby-room'
+      const name = document.createElement('strong')
+      name.textContent = room.name
+      row.append(name)
+      if (room.hasPassword) {
+        const lock = document.createElement('span')
+        lock.textContent = '\u{1F512}'
+        lock.title = 'Password required'
+        row.append(lock)
+      }
+      const meta = document.createElement('span')
+      meta.className = 'mf-lobby-meta'
+      meta.textContent = `${room.players}/${room.maxPlayers} players`
+      row.append(meta)
+      const join = document.createElement('button')
+      join.textContent = 'Join'
+      join.disabled = room.players >= room.maxPlayers
+      if (join.disabled) join.dataset.lock = '1'
+      join.onclick = () => this.joinRoom(room)
+      row.append(join)
+      list.append(row)
+    }
+    card.append(list)
+    const refresh = document.createElement('button')
+    refresh.className = 'ghost'
+    refresh.textContent = this.loading ? 'Searching…' : 'Refresh'
+    refresh.onclick = () => void this.refreshRooms()
+    card.append(refresh)
+
+    const form = document.createElement('div')
+    form.style.cssText = 'display:grid;gap:8px;border-top:1px solid #ffffff1f;padding-top:10px'
+    const title = document.createElement('div')
+    title.textContent = 'Create room'
+    title.style.cssText = 'font-size:12px;color:#9fc7bd;text-transform:uppercase;letter-spacing:.06em'
+    form.append(title)
+    form.append(this.field('Room name', this.input(this.draft.name, 'text', (v) => { this.draft.name = v })))
+    form.append(this.field('Max players', this.input(String(this.draft.maxPlayers), 'number', (v) => {
+      this.draft.maxPlayers = Math.max(2, Math.min(32, Math.round(Number(v) || 4)))
+    })))
+    form.append(this.field('Password (optional)', this.input(this.draft.password, 'password', (v) => { this.draft.password = v })))
+    const publicRow = document.createElement('div')
+    publicRow.className = 'mf-lobby-row'
+    const publicCheck = document.createElement('input')
+    publicCheck.type = 'checkbox'
+    publicCheck.checked = this.draft.isPublic
+    publicCheck.onchange = () => { this.draft.isPublic = publicCheck.checked }
+    publicRow.append(publicCheck, this.label(`Public (listed in server browser)`))
+    form.append(publicRow)
+    const create = document.createElement('button')
+    create.textContent = 'Create & Host'
+    create.onclick = () => {
+      const room = (this.cfg!.room || this.draft.name || 'lobby-1')
+        .toLowerCase().replace(/[^a-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'lobby-1'
+      this.connectLobby(room, this.draft.password)
+    }
+    form.append(create)
+    card.append(form)
+
+    const actions = document.createElement('div')
+    actions.className = 'mf-lobby-actions'
+    const closeBtn = document.createElement('button')
+    closeBtn.className = 'ghost'
+    closeBtn.textContent = 'Close'
+    closeBtn.onclick = () => this.close()
+    actions.append(closeBtn)
+    card.append(actions)
+    root.append(card)
+  }
+
+  private renderRoom(root: HTMLElement) {
+    const state: LobbyState | null = this.net!.getLobbyState()
+    const card = document.createElement('div')
+    card.className = 'mf-lobby-card'
+    const head = document.createElement('div')
+    head.className = 'mf-lobby-row'
+    const name = document.createElement('strong')
+    name.textContent = state?.name || this.cfg!.roomName
+    head.append(name)
+    const meta = document.createElement('span')
+    meta.className = 'mf-lobby-meta'
+    const players = state?.players.length || 1
+    meta.textContent = `${players}/${state?.maxPlayers || this.cfg!.maxPlayers} \u00B7 ${this.net!.isHost ? 'host' : 'guest'}`
+    head.append(meta)
+    card.append(head)
+    const list = document.createElement('div')
+    list.className = 'mf-lobby-players'
+    for (const p of state?.players || []) {
+      const row = document.createElement('div')
+      row.className = 'mf-lobby-player'
+      const who = document.createElement('span')
+      who.textContent = (p.isHost ? '\u{1F451} ' : '') + p.name
+      row.append(who)
+      const flag = document.createElement('span')
+      flag.style.cssText = 'margin-left:auto;color:' + (p.ready ? '#c3f48a' : '#8fb8ad')
+      flag.textContent = p.ready ? 'Ready' : 'Not ready'
+      row.append(flag)
+      list.append(row)
+    }
+    card.append(list)
+    const actions = document.createElement('div')
+    actions.className = 'mf-lobby-actions'
+    const ready = document.createElement('button')
+    ready.textContent = this.net!.getLobbyState()?.players.find((p) => p.id === (this.net as any).peerId)?.ready || this.net!.isHost && (this.net as any).lobbySelfReady ? 'Not ready' : 'Ready'
+    ready.onclick = () => {
+      const me = this.net!.getLobbyState()?.players.find((p) => p.id === (this.net as any).peerId)
+      const current = this.net!.isHost ? Boolean((this.net as any).lobbySelfReady) : Boolean(me?.ready)
+      this.net!.setLobbyReady(!current)
+    }
+    actions.append(ready)
+    if (this.net!.isHost) {
+      const start = document.createElement('button')
+      start.textContent = 'Start match'
+      start.onclick = () => this.net!.startLobbyGame()
+      actions.append(start)
+    } else {
+      const waiting = document.createElement('span')
+      waiting.className = 'mf-lobby-empty'
+      waiting.textContent = 'Waiting for host to start…'
+      actions.append(waiting)
+    }
+    const leave = document.createElement('button')
+    leave.className = 'danger'
+    leave.textContent = 'Leave'
+    leave.onclick = () => {
+      this.net!.disconnect()
+      this.view = 'browse'
+      this.status = ''
+      this.render()
+      void this.refreshRooms()
+    }
+    actions.append(leave)
+    card.append(actions)
+    root.append(card)
+  }
+
+  private joinRoom(room: LobbyRoomInfo) {
+    if (!room.hasPassword) {
+      this.connectLobby(room.room)
+      return
+    }
+    // Inline password prompt: reuse the create-form card as a join dialog.
+    this.status = ''
+    this.statusError = false
+    const root = this.root
+    root.textContent = ''
+    const card = document.createElement('div')
+    card.className = 'mf-lobby-card'
+    const title = document.createElement('h2')
+    title.textContent = `Join "${room.name}"`
+    card.append(title)
+    const sub = document.createElement('div')
+    sub.className = 'mf-lobby-sub'
+    sub.textContent = 'This room is password protected.'
+    card.append(sub)
+    const field = document.createElement('input')
+    field.type = 'password'
+    field.placeholder = 'Room password'
+    field.autofocus = true
+    card.append(field)
+    const actions = document.createElement('div')
+    actions.className = 'mf-lobby-actions'
+    const cancel = document.createElement('button')
+    cancel.className = 'ghost'
+    cancel.textContent = 'Cancel'
+    cancel.onclick = () => this.render()
+    const go = document.createElement('button')
+    go.textContent = 'Join'
+    go.onclick = () => this.connectLobby(room.room, field.value)
+    field.onkeydown = (ev) => { if (ev.key === 'Enter') go.onclick?.(undefined as never) }
+    actions.append(cancel, go)
+    card.append(actions)
+    root.append(card)
+  }
+
+  private input(value: string, type: string, onchange: (v: string) => void) {
+    const el = document.createElement('input')
+    el.type = type
+    el.value = value
+    el.oninput = () => onchange(el.value)
+    return el
+  }
+
+  private label(text: string) {
+    const el = document.createElement('span')
+    el.style.cssText = 'font-size:12px;color:#9fc7bd'
+    el.textContent = text
+    return el
+  }
+
+  private field(label: string, control: HTMLElement) {
+    const row = document.createElement('div')
+    row.className = 'mf-lobby-row'
+    const lab = document.createElement('label')
+    lab.textContent = label
+    row.append(lab, control)
+    return row
   }
 }
