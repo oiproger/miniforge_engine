@@ -448,7 +448,7 @@ export function createWorld(
       const sx = (1 / c).toFixed(5)
       const sy = (1 / rCount).toFixed(5)
       const ox = (col / c).toFixed(5)
-      const oy = (row / c).toFixed(5)
+      const oy = (row / rCount).toFixed(5)
       shaders.set(
         key,
         new d.Shader(
@@ -474,7 +474,7 @@ export function createWorld(
       const rad = Math.cbrt(Math.random())
       ox += Math.sin(ph) * Math.cos(th) * ss[0] * 0.5 * rad
       oy += Math.cos(ph) * ss[1] * 0.5 * rad
-      oz += Math.sin(ph) * Math.sin(th) * ss[0] * 0.5 * rad
+      oz += Math.sin(ph) * Math.sin(th) * ss[2] * 0.5 * rad
     }
     const dir = cfg.direction || [0, 1, 0]
     const dl = Math.hypot(dir[0], dir[1], dir[2]) || 1
@@ -3068,7 +3068,7 @@ function applyModelAssetClips(model: any, asset: { properties?: Record<string, a
       const x = (clip.x + 1) / 2
       const y = (1 - clip.y) / 2
       const visible = clip.z <= 1 && Math.abs(clip.x) <= 1 && Math.abs(clip.y) <= 1
-      return { x: x * w, y: y * h, xPercent: x * 100, yPercent: y * 100, visible: visible, depth }
+      return { x: x * w, y: y * h, xPercent: x * 100, yPercent: y * 100, visible, depth }
     },
     screenToRay(x: number, y: number): { origin: Vec3; direction: Vec3 } {
       const w = Math.max(1, container.clientWidth)
