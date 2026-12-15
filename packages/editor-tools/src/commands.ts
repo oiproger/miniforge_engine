@@ -1,5 +1,5 @@
 import { mat4, quat, vec3 } from 'gl-matrix'
-import { sampleTerrainGridHeight, type Terrain } from '../../project-schema/src'
+import { sampleTerrainGridHeight, type Terrain, type Vec3 } from '../../project-schema/src'
 
 export type ViewportCommandKind = 'snap-ground' | 'align-surface' | 'camera-to-view'
 
@@ -80,6 +80,79 @@ export function terrainNormal(t: Terrain, gx: number, gz: number): [number, numb
   const n = vec3.fromValues(-dhdx, 1, -dhdz)
   vec3.normalize(n, n)
   return [n[0], n[1], n[2]]
+}
+
+/** Local 'yxz' euler (radians) from a quaternion — same extraction as SceneNode.setWorldRotation. */
+export function eulerYXZFromQuat(q: quat): Vec3 {
+  const m = mat4.fromQuat(mat4.create(), q)
+  return [
+    Math.asin(-Math.max(-1, Math.min(1, m[9]))),
+    Math.atan2(m[8], m[10]),
+    Math.atan2(m[1], m[5]),
+  ]
+}
+
+/** Quaternion from a local 'yxz' euler (radians) — the local part of SceneNode.worldRotation. */
+export function quatFromEulerYXZ(e: Vec3): quat {
+  const k = 180 / Math.PI
+  return quat.fromEuler(quat.create(), e[0] * k, e[1] * k, e[2] * k, 'yxz')
+}
+
+/**
+ * New local euler after applying a world-space rotation `r` to an entity:
+ * world' = r * (parentWorld * local), so local' = parentWorld⁻¹ * r * parentWorld * local.
+ * `parentWorldQuat` is null for top-level entities.
+ */
+export function rotatedLocalEuler(localEuler: Vec3, parentWorldQuat: quat | null, r: quat): Vec3 {
+  const local = quatFromEulerYXZ(localEuler)
+  const world = parentWorldQuat ? quat.multiply(quat.create(), parentWorldQuat, local) : local
+  const rotated = quat.multiply(quat.create(), r, world)
+  const out = parentWorldQuat
+    ? quat.multiply(quat.create(), quat.invert(quat.create(), parentWorldQuat), rotated)
+    : rotated
+  return eulerYXZFromQuat(out)
+}
+
+/** Point rotated around a world pivot by `angle` radians about a unit world axis. */
+export function rotatePointAroundPivot(p: Vec3, pivot: Vec3, axis: Vec3, angle: number): Vec3 {
+  const rel = vec3.subtract(
+    vec3.create(),
+    vec3.fromValues(p[0], p[1], p[2]),
+    vec3.fromValues(pivot[0], pivot[1], pivot[2]),
+  )
+  const rotated = vec3.transformQuat(
+    vec3.create(),
+    rel,
+    quat.setAxisAngle(quat.create(), vec3.fromValues(axis[0], axis[1], axis[2]), angle),
+  )
+  const out = vec3.add(rotated, rotated, vec3.fromValues(pivot[0], pivot[1], pivot[2]))
+  return [out[0], out[1], out[2]]
+}
+
+/** Point scaled around a world pivot, per world axis. */
+export function scalePointAroundPivot(p: Vec3, pivot: Vec3, factor: Vec3): Vec3 {
+  return [
+    pivot[0] + (p[0] - pivot[0]) * factor[0],
+    pivot[1] + (p[1] - pivot[1]) * factor[1],
+    pivot[2] + (p[2] - pivot[2]) * factor[2],
+  ]
+}
+
+/** Local scale multiplied by a world-axis scale factor (exact for parents without their own scale). */
+export function scaledLocalScale(localScale: Vec3, factor: Vec3): Vec3 {
+  return [localScale[0] * factor[0], localScale[1] * factor[1], localScale[2] * factor[2]]
+}
+
+/**
+ * World-space direction of a viewport gizmo axis. Handles are drawn along the primary node's
+ * parent-space axis, so the world direction is that axis rotated by the parent's world rotation
+ * (identity for top-level nodes).
+ */
+export function gizmoAxisWorld(parentWorldQuat: quat | null, axis: 0 | 1 | 2): Vec3 {
+  const unit = vec3.fromValues(axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0)
+  const v = parentWorldQuat ? vec3.transformQuat(vec3.create(), unit, parentWorldQuat) : unit
+  const out = vec3.normalize(vec3.create(), v)
+  return [out[0], out[1], out[2]]
 }
 
 /**

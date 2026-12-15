@@ -24,7 +24,7 @@
 
 ## v3.1 (Next) — Editor QoL & Level Design Polish
 
-* **Faster Viewport Level Design**: box/multi-selection (`Shift+Click`) with group transform/delete, `Snap to Ground`, `Align to Surface`, and `Align Camera to View`. → *first slice shipped (marquee `Shift+drag`, group translate with single undo, all three surface/camera commands): [docs/EDITOR_QOL_3_1.md](docs/EDITOR_QOL_3_1.md); group rotate/scale around a shared pivot still open.*
+* **Faster Viewport Level Design**: box/multi-selection (`Shift+Click`) with group transform/delete, `Snap to Ground`, `Align to Surface`, and `Align Camera to View`. → *shipped (marquee `Shift+drag`, group translate/rotate/scale around a shared pivot with single undo, all three surface/camera commands): [docs/EDITOR_QOL_3_1.md](docs/EDITOR_QOL_3_1.md).*
 * **Instant Navigation & Asset Workflow**: unified Command Palette (`Ctrl+K` / `Cmd+K`), search & folders/tags in Scene Tree and Assets, and Drag-and-Drop of Prefabs, Models, and Materials directly into the 3D viewport. → *shipped (palette, tag search, DnD verified): [docs/EDITOR_QOL_3_1.md](docs/EDITOR_QOL_3_1.md).*
 * **Inspector & Play Mode Comfort**: visual Undo/Redo history stack, `Copy / Paste Component`, `Play from Here` (spawn at editor camera), quick scene reload (`Shift+R`; `R` stays on the Scale tool), and an integrated **Console** tab next to Performance with clickable script error links. → *shipped: [docs/EDITOR_QOL_3_1.md](docs/EDITOR_QOL_3_1.md).*
 
