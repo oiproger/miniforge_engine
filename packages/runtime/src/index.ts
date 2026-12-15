@@ -6,7 +6,7 @@ import { parseEventGraph } from '../../project-schema/src'
 import { createEventGraphLifecycle } from './eventGraph'
 import { SceneNode, Vector3 } from '../../graphics/src/scene'
 import { createWorld } from '../../graphics/src'
-import { bakeNavZone, findNavPath, sampleTerrainLayerAt, setNavAreaState, needsPhysics, instantiatePrefab, makePrefab, subtree, uid, type NavZone } from '../../project-schema/src'
+import { bakeNavZone, findNavPath, sampleTerrainLayerAt, setNavAreaState, needsPhysics, instantiatePrefab, makePrefab, subtree, uid, emitterOptions, pointInZone, type AudioEmitterFields, type NavZone, type ReverbZone } from '../../project-schema/src'
 import { bindRule } from '../../behaviors/src/rules'
 import type { Component, Entity, Project, Terrain, Vec3 } from '../../project-schema/src'
 import { behavior } from '../../behaviors/src'
@@ -115,7 +115,14 @@ export async function startGame(
     coins: Actor[] = [],
     hazards: Actor[] = [],
     solids: Actor[] = [],
-    volumes: Actor[] = []
+    volumes: Actor[] = [],
+    zones: ZoneTracker[] = []
+  interface ZoneTracker {
+    entity: Entity
+    params: ReverbZone
+    inside: boolean
+    consumed: boolean
+  }
   const contacts = new Set<string>()
   const activeTriggers = new Map<string, Set<string>>()
   let scene = project.scenes.find((s) => s.id === sceneId)!
@@ -1612,6 +1619,9 @@ export async function startGame(
         setLowpass: (handle, hz) => audioEngine.setLowpass(handle, hz),
         setPosition: (handle, pos) => audioEngine.setPosition(handle, pos),
         setBusVolume: (bus, vol) => audioEngine.setBusVolume(bus, vol),
+        setReverb: (amount, fade) => audioEngine.setReverb(amount, fade),
+        playMusic: (assetId, opts) => audioEngine.playMusic(assetId, opts),
+        stopMusic: (fade) => audioEngine.stopMusic(fade),
       },
       animation: {
         play: (id, clip, loop = true, speed = 1, blendTime = 0) => world.playAnimation(id, clip, loop, speed, blendTime),
@@ -1732,6 +1742,13 @@ export async function startGame(
     if (c.type === 'animation' && c.event)
       scopedEvents.on(c.event, () => world.playAnimation(entity.id, c.clip, c.loop, c.speed))
     if (c.type === 'collider' && c.trigger) volumes.push({ entity, object, params: c })
+    if (c.type === 'audio' && c.asset && c.autoPlay !== false) {
+      const emitterOptionsData = emitterOptions(c as unknown as AudioEmitterFields, object.getWorldPosition(new Vector3()).toArray())
+      const handle = audioEngine.play(c.asset, emitterOptionsData)
+      if (handle) track(() => audioEngine.stop(handle))
+    }
+    if (c.type === 'reverbZone' && c.enabled !== false)
+      zones.push({ entity, params: c as ReverbZone, inside: false, consumed: false })
     if (c.type === 'script') {
       const module = options.scripts?.[c.asset]
       if (module)
@@ -1789,6 +1806,8 @@ export async function startGame(
       destroying.clear()
       activeTriggers.clear()
       volumes = []
+      zones = []
+      audioEngine.setReverb(0)
       overlay.close()
       unloading = false
       contacts.clear()
@@ -1986,6 +2005,28 @@ export async function startGame(
       emit(name, { source: b, other: a })
     }
   }
+  /** Reverb/music trigger zones: crossfade on listener enter/exit (v3.2). */
+  function updateZones(pos: Vec3) {
+    for (const z of zones) {
+      if (!active(z.entity.id) || (z.params.once && z.consumed)) continue
+      const inside = pointInZone(pos, z.params, z.entity.transform)
+      if (inside === z.inside) continue
+      z.inside = inside
+      const fade = Math.max(0.05, Number(z.params.fadeTime ?? 0.8))
+      if (inside) {
+        if (z.params.once) z.consumed = true
+        if (z.params.mode === 'reverb') audioEngine.setReverb(Number(z.params.reverbAmount ?? 0.35), fade)
+        else audioEngine.playMusic(z.params.asset, { volume: Number(z.params.volume ?? 0.8), fadeTime: fade })
+        emit('zone.enter', { source: z.entity.id, mode: z.params.mode })
+        lifecycle.call('onZoneEnter', undefined, z.entity.id)
+      } else {
+        if (z.params.mode === 'reverb') audioEngine.setReverb(0, fade)
+        else audioEngine.stopMusic(fade)
+        emit('zone.exit', { source: z.entity.id, mode: z.params.mode })
+        lifecycle.call('onZoneExit', undefined, z.entity.id)
+      }
+    }
+  }
   function control(dt: number) {
     if (!player || !active(player.entity.id)) return
     const actor = player,
@@ -2149,6 +2190,7 @@ export async function startGame(
       if (phase === 'playing' && !busy) {
         const fwd = cameraForward()
         audioEngine.updateListener(world.camera.position.toArray(), fwd.toArray())
+        updateZones(world.camera.position.toArray())
         tweens.update(dt)
         sequencerPlayer.update(dt)
       if (lastApi) { pluginHost.start(lastApi); pluginHost.update(dt, lastApi) }
