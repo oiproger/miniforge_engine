@@ -78,6 +78,10 @@ import {
   Music2,
   Triangle,
   Search,
+  ArrowDownToLine,
+  Axis3d,
+  History,
+  RefreshCw,
   HardDrive,
   Workflow,
   Aperture,
@@ -103,7 +107,9 @@ import {
   type Vec3,
 } from '../../../packages/project-schema/src'
 import { createTemplate, freshTemplate } from '../../../templates'
-import { SceneViewport, type TerrainBrushConfig, type ScatterBrushConfig } from '../../../packages/editor-tools/src'
+import { SceneViewport, type TerrainBrushConfig, type ScatterBrushConfig, type ViewportApi, type ViewportCommandKind } from '../../../packages/editor-tools/src'
+import { CommandPalette, type EditorCommand } from './CommandPalette'
+import { findScriptRefInLine } from './consoleLinks'
 import { buildGame, previewGame, exportProject, importProject, canLaunchSteamPreview } from '../../../packages/exporter/src'
 import { projectIssues, type ProjectIssue } from '../../../packages/project-schema/src/references'
 import { Inspector } from './Inspector'
@@ -224,6 +230,11 @@ function App() {
     [sidebar, sizeSidebar] = useState(() => Number(localStorage.getItem('forge.left')) || 214),
     [right, sizeRight] = useState(() => Number(localStorage.getItem('forge.right')) || 268),
     [bottom, sizeBottom] = useState(() => Number(localStorage.getItem('forge.dock')) || 220)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [viewportCommand, setViewportCommand] = useState<{ kind: ViewportCommandKind; token: number } | null>(null)
+  const viewportApi = useRef<ViewportApi | null>(null)
+  const [undoLabels, setUndoLabels] = useState<string[]>([]),
+    [redoLabels, setRedoLabels] = useState<string[]>([])
   const fileInput = useRef<HTMLInputElement>(null),
     assetInput = useRef<HTMLInputElement>(null),
     frame = useRef<HTMLIFrameElement>(null),
@@ -235,18 +246,20 @@ function App() {
     say(s)
     setLogs((l) => [...l.slice(-150), s])
   }
-  function change(next: Project) {
+  function change(next: Project, label = 'Edit') {
     if (next === p) return
     const before = live.current
     live.current = next
     setHistory((h) => [...h.slice(-30), before])
+    setUndoLabels((l) => [...l.slice(-30), label])
+    setRedoLabels([])
     setFuture([])
     setP(next)
   }
-  function patch(fn: (p: Project) => void) {
+  function patch(fn: (p: Project) => void, label?: string) {
     const n = structuredClone(p)
     fn(n)
-    change(n)
+    change(n, label)
   }
   function select(id: string | null, add = false) {
     sel((prev) =>
@@ -260,6 +273,8 @@ function App() {
     setP(next)
     setHistory([])
     setFuture([])
+    setUndoLabels([])
+    setRedoLabels([])
     select(getScene(next).entities.find((e) => e.id === 'player')?.id ?? null)
     setHasSessionProject(true)
     setShowHub(false)
@@ -270,6 +285,8 @@ function App() {
       setP(history.at(-1)!)
       setHistory(history.slice(0, -1))
       setFuture([p, ...future])
+      setRedoLabels((l) => [undoLabels.at(-1) ?? 'Edit', ...l])
+      setUndoLabels((l) => l.slice(0, -1))
     }
   }
   function redo() {
@@ -277,7 +294,28 @@ function App() {
       setP(future[0])
       setFuture(future.slice(1))
       setHistory([...history, p])
+      setUndoLabels((l) => [...l, redoLabels[0] ?? 'Edit'])
+      setRedoLabels((l) => l.slice(1))
     }
+  }
+  /** Jump the undo stack to an earlier state in one step (history stack panel). */
+  function undoTo(index: number) {
+    if (index < 0 || index >= history.length) return
+    setP(history[index])
+    setFuture([...history.slice(index + 1), p, ...future])
+    setRedoLabels([...undoLabels.slice(index), ...redoLabels])
+    setUndoLabels(undoLabels.slice(0, index))
+    setHistory(history.slice(0, index))
+  }
+  /** Jump the redo stack forward N states in one step (history stack panel). */
+  function redoTo(steps: number) {
+    const take = Math.max(0, Math.min(steps, future.length))
+    if (!take) return
+    setP(future[take - 1])
+    setHistory([...history, p, ...future.slice(0, take - 1)])
+    setFuture(future.slice(take))
+    setUndoLabels([...undoLabels, ...redoLabels.slice(0, take)])
+    setRedoLabels(redoLabels.slice(take))
   }
   useEffect(() => {
     restore()
@@ -376,6 +414,40 @@ function App() {
     setPreview(null)
     setNativeSteamPreview(false)
     setTab('scene')
+  }
+  /** Quick scene reload: restart the running preview with a fresh project clone (Shift+R). */
+  const restartPreview = () => {
+    if (!preview) {
+      note('Preview is not running')
+      return
+    }
+    setPreview(structuredClone(p))
+    frame.current?.contentWindow?.postMessage({ type: 'miniforge:resume' }, '*')
+    note('Preview restarted')
+  }
+  /** Play from Here: spawn the player at the editor camera position and yaw. */
+  const playFromHere = () => {
+    const pose = viewportApi.current?.cameraPose()
+    if (!pose) {
+      note('Viewport is not ready yet')
+      return
+    }
+    const proj = structuredClone(p)
+    const sc = getScene(proj)
+    const player = sc.entities.find((e) => e.id === 'player') ?? sc.entities.find((e) => /player/i.test(e.name))
+    if (player) {
+      player.transform.position = [...pose.position] as Vec3
+      player.transform.rotation = [0, pose.yaw, 0]
+      note('Play from Here · ' + player.name)
+    } else {
+      note('Play from Here: no player entity found, playing normally')
+    }
+    setTab('game')
+    setPreview(proj)
+  }
+  const runViewportCommand = (kind: ViewportCommandKind) => {
+    if (tab !== 'scene') setTab('scene')
+    setViewportCommand({ kind, token: performance.now() })
   }
   async function save(forcePick = false) {
     try {
@@ -856,6 +928,11 @@ function App() {
         setFull(false)
         return
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPaletteOpen(true)
+        return
+      }
       if (
         (e.target as HTMLElement).closest('input,select,textarea,[contenteditable=true]') ||
         target ||
@@ -871,6 +948,7 @@ function App() {
       else if (mod && k === 'd') duplicate()
       else if (k === 'delete' && selected) remove()
       else if (k === 'f') setFocus((f) => f + 1)
+      else if (k === 'r' && e.shiftKey) restartPreview()
       else if (['q', 'w', 'e', 'r'].includes(k)) setTool(tools['qwer'.indexOf(k)][0])
     }
     window.addEventListener('keydown', key)
@@ -914,6 +992,54 @@ function App() {
       <Icon />
     </button>
   )
+  const editorCommands: EditorCommand[] = [
+    { id: 'save', label: 'Save project', hint: 'Ctrl S', keywords: 'disk archive', run: () => void save(false) },
+    { id: 'export-archive', label: 'Export archive (.miniforge)', keywords: 'download', run: () => void saveArchive() },
+    { id: 'undo', label: 'Undo', hint: 'Ctrl Z', run: undo },
+    { id: 'redo', label: 'Redo', hint: 'Ctrl Y', run: redo },
+    { id: 'duplicate', label: 'Duplicate selection', hint: 'Ctrl D', run: () => duplicate() },
+    { id: 'delete', label: 'Delete selection', hint: 'Del', run: () => selected && remove() },
+    { id: 'tool-select', label: 'Tool: Select', hint: 'Q', run: () => setTool('select') },
+    { id: 'tool-move', label: 'Tool: Move', hint: 'W', run: () => setTool('translate') },
+    { id: 'tool-rotate', label: 'Tool: Rotate', hint: 'E', run: () => setTool('rotate') },
+    { id: 'tool-scale', label: 'Tool: Scale', hint: 'R', run: () => setTool('scale') },
+    { id: 'toggle-grid', label: 'Toggle grid', run: () => setGrid(!grid) },
+    { id: 'toggle-snap', label: 'Toggle snap to grid', run: () => setSnap(!snap) },
+    { id: 'toggle-ortho', label: 'Toggle orthographic / perspective', run: () => setOrtho(!ortho) },
+    { id: 'toggle-helpers', label: 'Toggle viewport helpers', run: () => setHelpers(!helpers) },
+    { id: 'frame', label: 'Frame selected object', hint: 'F', run: () => setFocus((f) => f + 1) },
+    { id: 'maximize', label: 'Maximize viewport', run: () => setFull(!full) },
+    { id: 'snap-ground', label: 'Snap selection to ground', keywords: 'drop surface terrain', run: () => runViewportCommand('snap-ground') },
+    { id: 'align-surface', label: 'Align selection to surface', keywords: 'terrain normal slope tilt', run: () => runViewportCommand('align-surface') },
+    { id: 'camera-view', label: 'Align camera entity to viewport view', keywords: 'game camera pose', run: () => runViewportCommand('camera-to-view') },
+    { id: 'scatter', label: 'Toggle Prop / Foliage Scatter Brush', run: () => setScatterBrush((b) => ({ ...b, enabled: !b.enabled })) },
+    { id: 'play', label: 'Play', run: play },
+    { id: 'play-here', label: 'Play from Here (editor camera)', run: playFromHere },
+    { id: 'restart', label: 'Restart preview', hint: 'Shift R', run: restartPreview },
+    { id: 'stop', label: 'Stop preview', run: stop },
+    { id: 'dock-assets', label: 'Open dock: Assets', run: () => setDock('Assets') },
+    { id: 'dock-console', label: 'Open dock: Console', run: () => setDock('Console') },
+    { id: 'dock-scripts', label: 'Open dock: Scripts', run: () => setDock('Scripts') },
+    { id: 'dock-build', label: 'Open dock: Build', run: () => setDock('Build') },
+    { id: 'dock-performance', label: 'Open dock: Performance', run: () => setDock('Performance') },
+    { id: 'tab-scene', label: 'Open tab: Scene', run: () => setTab('scene') },
+    { id: 'tab-game', label: 'Open tab: Game', run: play },
+    { id: 'tab-script', label: 'Open tab: Script', run: () => setTab('script') },
+    ...assetsMenu.map((m) => ({ id: 'new-' + m[0], label: String(m[0]), keywords: 'create asset new', run: () => (m[1] as () => void)() })),
+    { id: 'settings', label: 'Project settings', run: () => edit('settings') },
+    { id: 'ui-editor', label: 'UI editor', run: () => edit('ui') },
+    { id: 'locales', label: 'Localization', run: () => edit('locales') },
+    { id: 'export-settings', label: 'Export settings', run: () => modal('exportSettings') },
+    { id: 'platform', label: 'Platform settings', run: () => modal('platform') },
+    { id: 'build', label: 'Build profiles', keywords: 'export zip', run: () => modal('export') },
+    { id: 'input', label: 'Input, Gamepad & Touch', run: () => setShowInputManager(true) },
+    { id: 'multiplayer', label: 'Multiplayer & Net Debugger', run: () => setShowMultiplayer(true) },
+    { id: 'steam', label: 'Steamworks & Debug Panel', run: () => setShowSteam(true) },
+    { id: 'profiler', label: 'Scene Profiler', run: () => setShowProfiler((v) => !v) },
+    { id: 'hub', label: 'Project Hub', keywords: 'open create projects', run: () => { setPreview(null); setShowHub(true) } },
+    { id: 'import', label: 'Import assets…', run: () => assetInput.current?.click() },
+    { id: 'palette', label: 'Command palette', hint: 'Ctrl K', run: () => setPaletteOpen(true) },
+  ]
   return (
     <div
       className={'studio ' + (full ? 'fullscreen' : '')}
@@ -1033,6 +1159,20 @@ function App() {
           </button>
           <button
             className="stop"
+            aria-label="Play options"
+            title="Play options: Play from Here (editor camera), restart preview"
+            onClick={(e) =>
+              menuFrom(e.currentTarget, [
+                ['Play', play, Play],
+                ['Play from Here (editor camera)', playFromHere, Camera],
+                ['Restart preview (Shift+R)', restartPreview, RefreshCw],
+              ])
+            }
+          >
+            <ChevronDown size={12} />
+          </button>
+          <button
+            className="stop"
             aria-label="Pause preview"
             disabled={!preview}
             onClick={() => frame.current?.contentWindow?.postMessage({ type: 'miniforge:pause' }, '*')}
@@ -1049,6 +1189,40 @@ function App() {
           </button>
           <button className="icon" title="Redo (Ctrl+Y)" disabled={!future.length} onClick={redo}>
             <Redo2 />
+          </button>
+          <button
+            className="icon"
+            title="Undo / redo history stack"
+            aria-label="Undo / redo history stack"
+            disabled={!history.length && !future.length}
+            onClick={(e) =>
+              menuFrom(e.currentTarget, [
+                ...undoLabels
+                  .map((label, i) => ({ label, i }))
+                  .slice(-10)
+                  .reverse()
+                  .map(
+                    ({ label, i }) =>
+                      [
+                        'Undo · ' + label,
+                        () => undoTo(i),
+                        Undo2,
+                      ] as MenuItem,
+                  ),
+                ...redoLabels
+                  .slice(0, 5)
+                  .map(
+                    (label, j) =>
+                      [
+                        'Redo · ' + label,
+                        () => redoTo(j + 1),
+                        Redo2,
+                      ] as MenuItem,
+                  ),
+              ])
+            }
+          >
+            <History />
           </button>
           <i className="separator" />
           <span className="webgl-badge">
@@ -1112,6 +1286,7 @@ function App() {
                 project={p}
                 sceneId={p.activeScene}
                 selectedId={selected}
+                selectedIds={selection}
                 tool={tool}
                 grid={grid}
                 snap={snap}
@@ -1119,6 +1294,35 @@ function App() {
                 onDropAsset={dropAsset}
                 helpers={helpers}
                 focusToken={focus}
+                command={viewportCommand}
+                controllerRef={viewportApi}
+                onSelectMany={(ids, additive) =>
+                  sel((prev) => (additive ? [...new Set([...prev, ...ids])] : ids))
+                }
+                onEntitiesTransform={(updates) =>
+                  patch(
+                    (n) => {
+                      const sc = getScene(n)
+                      for (const u of updates) {
+                        const ent = sc.entities.find((x) => x.id === u.id)
+                        if (ent) ent.transform = u.transform
+                      }
+                    },
+                    'Viewport transform',
+                  )
+                }
+                onCommandDone={(kind, ok, detail) => {
+                  const names: Record<ViewportCommandKind, string> = {
+                    'snap-ground': 'Snap to ground',
+                    'align-surface': 'Align to surface',
+                    'camera-to-view': 'Camera aligned to viewport',
+                  }
+                  note(
+                    ok
+                      ? names[kind] + (detail ? ' · ' + detail : '')
+                      : names[kind] + ': ' + (detail || 'not available'),
+                  )
+                }}
               terrainBrush={terrainBrush}
               onTerrainBrushChange={patchTerrainBrush}
               onTerrainEdit={(entityId, patchData, commit) => {
@@ -1242,6 +1446,9 @@ function App() {
                   <div className="toolstrip">
                     {iconBtn('Grid', Grid2X2, () => setGrid(!grid), grid)}
                     {iconBtn('Snap to grid', Magnet, () => setSnap(!snap), snap)}
+                    {iconBtn('Snap selection to ground', ArrowDownToLine, () => runViewportCommand('snap-ground'))}
+                    {iconBtn('Align selection to surface (terrain normal)', Axis3d, () => runViewportCommand('align-surface'))}
+                    {iconBtn('Align camera entity to viewport view', Camera, () => runViewportCommand('camera-to-view'))}
                   </div>
                   <div className="toolstrip">
                     {iconBtn(
@@ -1325,7 +1532,40 @@ function App() {
               {dock === 'Console' ? (
                 <>
                   <strong>Session console</strong>
-                  {logs.length ? logs.map((l, i) => <p key={i}>{l}</p>) : <p>No messages in this session.</p>}
+                  {logs.length ? (
+                    logs.map((l, i) => {
+                      const scriptRef = findScriptRefInLine(
+                        l,
+                        p.assets.filter((a) => a.type === 'script'),
+                      )
+                      return (
+                        <p
+                          key={i}
+                          className={
+                            'console-line' +
+                            (/((\[error\])|game script|script\.error|failed to start)/i.test(l)
+                              ? ' error'
+                              : '')
+                          }
+                        >
+                          {l}
+                          {scriptRef && (
+                            <button
+                              className="console-link"
+                              onClick={() => {
+                                setActiveScript(scriptRef.id)
+                                setTab('script')
+                              }}
+                            >
+                              <Code2 size={11} /> Open {scriptRef.name}
+                            </button>
+                          )}
+                        </p>
+                      )
+                    })
+                  ) : (
+                    <p>No messages in this session.</p>
+                  )}
                 </>
               ) : dock === 'Scripts' ? (
                 <>
@@ -1441,6 +1681,7 @@ function App() {
       {target && (
         <Authoring key={target} project={p} target={target} focusUiId={focusUiId} onChange={change} onClose={() => {setFocusUiId(undefined);edit('')}} />
       )}
+      <CommandPalette open={paletteOpen} commands={editorCommands} onClose={() => setPaletteOpen(false)} />
       {showProfiler && <SceneProfiler p={p} runtimeStats={preview ? stats : undefined} onClose={() => setShowProfiler(false)} />}
       {showSteam && (
         <SteamStudio
