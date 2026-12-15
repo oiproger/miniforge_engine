@@ -375,6 +375,34 @@ export function SceneViewport(props: ViewportProps) {
       ctx.lineWidth = width
       ctx.stroke()
     }
+    function tag(at: Vector3, text: string, color = '#eef4fa') {
+      const q = project(at)
+      if (!q) return
+      ctx.font = '600 10px system-ui, sans-serif'
+      const w = ctx.measureText(text).width
+      ctx.fillStyle = 'rgba(13, 18, 25, 0.78)'
+      ctx.fillRect(q.x - w / 2 - 5, q.y - 21, w + 10, 15)
+      ctx.fillStyle = color
+      ctx.fillText(text, q.x - w / 2, q.y - 10)
+    }
+    function ring3d(center: Vector3, radius: number, plane: 'xz' | 'xy' | 'yz', color: string, width = 1, dash: number[] = []) {
+      const segs = 28
+      if (dash.length) ctx.setLineDash(dash)
+      let prev: Vector3 | null = null
+      for (let i = 0; i <= segs; i++) {
+        const t = (i / segs) * Math.PI * 2
+        const local =
+          plane === 'xz'
+            ? new Vector3(Math.cos(t) * radius, 0, Math.sin(t) * radius)
+            : plane === 'xy'
+              ? new Vector3(Math.cos(t) * radius, Math.sin(t) * radius, 0)
+              : new Vector3(0, Math.cos(t) * radius, Math.sin(t) * radius)
+        const wp = new Vector3(center.x + local.x, center.y + local.y, center.z + local.z)
+        if (prev) line(prev, wp, color, width)
+        prev = wp
+      }
+      if (dash.length) ctx.setLineDash([])
+    }
     function frame() {
       raf = requestAnimationFrame(frame)
       if (latest.current.visible === false || !el.clientWidth || document.hidden) return
@@ -438,12 +466,15 @@ export function SceneViewport(props: ViewportProps) {
         const p = latest.current.project
         for (const e of p.scenes.find((s) => s.id === (latest.current.sceneId ?? p.activeScene))?.entities ??
           []) {
-          const c = e.components.find(
-            (c) => ['light', 'camera', 'collider', 'bakeZone', 'navZone'].includes(c.type) && c.enabled !== false,
+          const comps = e.components.filter(
+            (c) =>
+              ['light', 'camera', 'collider', 'bakeZone', 'navZone', 'audio', 'reverbZone'].includes(c.type) &&
+              c.enabled !== false,
           )
           const n = world.objects.get(e.id)
-          if (!c || !n?.active) continue
+          if (!comps.length || !n?.active) continue
           const center = n.getWorldPosition(new Vector3())
+          for (const c of comps) {
           if (c.type === 'navZone') {
             const nz = c as NavZone
             if (nz.showOverlay === false) continue
@@ -463,6 +494,20 @@ export function SceneViewport(props: ViewportProps) {
               const b = new Vector3(lnk.to[0], lnk.to[1] + 0.15, lnk.to[2])
               line(a, b, lnk.enabled === false ? '#88888888' : '#ffb84d', 2.2)
             }
+            const hw = (nz.size?.[0] ?? 0) / 2,
+              hd = (nz.size?.[1] ?? 0) / 2
+            if (hw > 0 && hd > 0) {
+              const tr = e.transform
+              const y = tr.position[1] + 0.08
+              const base = [
+                new Vector3(tr.position[0] - hw, y, tr.position[2] - hd),
+                new Vector3(tr.position[0] + hw, y, tr.position[2] - hd),
+                new Vector3(tr.position[0] + hw, y, tr.position[2] + hd),
+                new Vector3(tr.position[0] - hw, y, tr.position[2] + hd),
+              ]
+              for (let i = 0; i < 4; i++) line(base[i], base[(i + 1) % 4], '#58d8ff77', 1.4)
+              tag(base[0], 'NAVGRID ' + nz.cols + '×' + nz.rows, '#9fdcff')
+            }
           } else if (c.type === 'collider') {
             const scale = n.getWorldScale(new Vector3()),
               size = c.size ?? scale.toArray()
@@ -477,9 +522,51 @@ export function SceneViewport(props: ViewportProps) {
                 ),
               ),
             )
+            const trigger = c.trigger === true
+            if (trigger) ctx.setLineDash([5, 4])
             for (let i = 0; i < 8; i++)
               for (let j = 0; j < 3; j++)
-                if (!(i & (1 << j))) line(corners[i], corners[i | (1 << j)], '#80c99f66')
+                if (!(i & (1 << j))) line(corners[i], corners[i | (1 << j)], trigger ? '#ffb84dbb' : '#80c99f66', trigger ? 1.6 : 1)
+            if (trigger) {
+              ctx.setLineDash([])
+              tag(center, 'TRIGGER', '#ffcf8a')
+            }
+          } else if (c.type === 'audio') {
+            const radius = Math.max(1, Number(c.radius ?? 12))
+            if (c.spatial !== false) {
+              ring3d(center, radius, 'xz', '#58d8ffaa', 1.5)
+              ring3d(center, radius, 'xy', '#58d8ff66', 1)
+              ring3d(center, radius, 'yz', '#58d8ff66', 1)
+              const ref = Math.max(0.1, Number(c.refDistance ?? 2))
+              if (ref < radius) ring3d(center, ref, 'xz', '#58d8ff44', 1, [4, 4])
+              tag(center, 'AUDIO · R' + Math.round(radius), '#9fdcff')
+            } else {
+              tag(center, 'AUDIO · 2D', '#9fdcff')
+            }
+          } else if (c.type === 'reverbZone') {
+            const scale = n.getWorldScale(new Vector3()),
+              size = (c.size ?? [8, 3, 8]) as [number, number, number]
+            if ((c.shape ?? 'box') === 'sphere') {
+              const r = Math.max(0.5, size[0] / 2)
+              ring3d(center, r, 'xz', '#c9a2ff99', 1.4)
+              ring3d(center, r, 'xy', '#c9a2ff55', 1)
+            } else {
+              const corners = Array.from({ length: 8 }, (_, i) =>
+                n.localToWorld(
+                  new Vector3(
+                    ...(axes.map((axis, j) => ((((i >> j) & 1) - 0.5) * size[j]) / (scale[axis] || 1)) as [
+                      number,
+                      number,
+                      number,
+                    ]),
+                  ),
+                ),
+              )
+              for (let i = 0; i < 8; i++)
+                for (let j = 0; j < 3; j++)
+                  if (!(i & (1 << j))) line(corners[i], corners[i | (1 << j)], '#c9a2ff88', 1.4)
+            }
+            tag(center, (c.mode ?? 'reverb').toUpperCase() + ' ZONE', '#e2c9ff')
           } else {
             const q = project(center)
             if (!q) continue
@@ -493,6 +580,7 @@ export function SceneViewport(props: ViewportProps) {
               ctx.closePath()
             }
             ctx.stroke()
+          }
           }
         }
       }
