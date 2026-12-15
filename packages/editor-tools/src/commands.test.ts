@@ -1,12 +1,20 @@
 import { describe, expect, it } from 'vitest'
+import { quat, vec3 } from 'gl-matrix'
 import { makeTerrain } from '../../project-schema/src'
 import {
   eulerFromYawPitch,
   eulerYXZForNormal,
+  eulerYXZFromQuat,
+  gizmoAxisWorld,
   groundOffset,
   lookDirection,
   orbitCameraPose,
   poseFromDirection,
+  quatFromEulerYXZ,
+  rotatePointAroundPivot,
+  rotatedLocalEuler,
+  scalePointAroundPivot,
+  scaledLocalScale,
   terrainNormal,
 } from './commands'
 
@@ -146,5 +154,99 @@ describe('eulerYXZForNormal', () => {
   it('tolerates degenerate normals', () => {
     const e = eulerYXZForNormal([0, 0, 0], 0.5)
     expect(e[1]).toBeCloseTo(0.5, 5)
+  })
+})
+
+describe('rotatePointAroundPivot', () => {
+  it('rotates about the world origin (right-hand rule around +Y)', () => {
+    const out = rotatePointAroundPivot([1, 0, 0], [0, 0, 0], [0, 1, 0], Math.PI / 2)
+    expect(out[0]).toBeCloseTo(0, 6)
+    expect(out[1]).toBeCloseTo(0, 6)
+    expect(out[2]).toBeCloseTo(-1, 6)
+  })
+
+  it('keeps the pivot offset and fixes points on the axis', () => {
+    const out = rotatePointAroundPivot([6, 0, 0], [5, 0, 0], [0, 1, 0], Math.PI / 2)
+    expect(out[0]).toBeCloseTo(5, 6)
+    expect(out[2]).toBeCloseTo(-1, 6)
+    const onAxis = rotatePointAroundPivot([0, 7, 0], [0, 0, 0], [0, 1, 0], 1.234)
+    expect(onAxis[1]).toBeCloseTo(7, 6)
+    expect(Math.hypot(onAxis[0], onAxis[2])).toBeCloseTo(0, 6)
+  })
+})
+
+describe('scalePointAroundPivot / scaledLocalScale', () => {
+  it('scales offsets per world axis around the pivot', () => {
+    const out = scalePointAroundPivot([6, 2, -4], [5, 0, 0], [2, 3, 1])
+    expect(out[0]).toBeCloseTo(7, 6)
+    expect(out[1]).toBeCloseTo(6, 6)
+    expect(out[2]).toBeCloseTo(-4, 6)
+    const fixed = scalePointAroundPivot([5, 0, 0], [5, 0, 0], [2, 2, 2])
+    expect(fixed[0]).toBeCloseTo(5, 6)
+    expect(fixed[1]).toBeCloseTo(0, 6)
+    expect(fixed[2]).toBeCloseTo(0, 6)
+  })
+
+  it('multiplies local scales component-wise', () => {
+    expect(scaledLocalScale([2, 3, 4], [0.5, 2, 1])).toEqual([1, 6, 4])
+  })
+})
+
+describe('quatFromEulerYXZ / eulerYXZFromQuat', () => {
+  it('round-trips a local euler', () => {
+    const e: [number, number, number] = [0.3, 1.1, -0.4]
+    const back = eulerYXZFromQuat(quatFromEulerYXZ(e))
+    expect(back[0]).toBeCloseTo(e[0], 5)
+    expect(back[1]).toBeCloseTo(e[1], 5)
+    expect(back[2]).toBeCloseTo(e[2], 5)
+  })
+})
+
+describe('rotatedLocalEuler', () => {
+  it('matches the per-axis convention for world-Y rotations of a top-level entity', () => {
+    const local: [number, number, number] = [0.2, 0.9, -0.1]
+    const angle = Math.PI / 6
+    const out = rotatedLocalEuler(
+      local,
+      null,
+      quat.setAxisAngle(quat.create(), vec3.fromValues(0, 1, 0), angle),
+    )
+    // 'yxz' order puts Y outermost, so a world-Y premultiply just adds to the yaw.
+    expect(out[0]).toBeCloseTo(local[0], 5)
+    expect(out[1]).toBeCloseTo(local[1] + angle, 5)
+    expect(out[2]).toBeCloseTo(local[2], 5)
+  })
+
+  it('compensates the parent world rotation', () => {
+    const local: [number, number, number] = [0.2, 0.9, -0.1]
+    const parent = quat.setAxisAngle(quat.create(), vec3.fromValues(0, 1, 0), 0.7)
+    const r = quat.setAxisAngle(quat.create(), vec3.fromValues(1, 0, 0), Math.PI / 5)
+    const out = rotatedLocalEuler(local, parent, r)
+    const worldAfter = quat.multiply(quat.create(), parent, quatFromEulerYXZ(out))
+    const expectedWorld = quat.multiply(
+      quat.create(),
+      r,
+      quat.multiply(quat.create(), parent, quatFromEulerYXZ(local)),
+    )
+    const a = eulerYXZFromQuat(worldAfter)
+    const b = eulerYXZFromQuat(expectedWorld)
+    expect(a[0]).toBeCloseTo(b[0], 4)
+    expect(a[1]).toBeCloseTo(b[1], 4)
+    expect(a[2]).toBeCloseTo(b[2], 4)
+  })
+})
+
+describe('gizmoAxisWorld', () => {
+  it('returns unit world axes for top-level nodes', () => {
+    expect(gizmoAxisWorld(null, 0)).toEqual([1, 0, 0])
+    expect(gizmoAxisWorld(null, 1)).toEqual([0, 1, 0])
+    expect(gizmoAxisWorld(null, 2)).toEqual([0, 0, 1])
+  })
+
+  it('rotates the axis by the parent world rotation', () => {
+    const yawQuarter = quat.setAxisAngle(quat.create(), vec3.fromValues(0, 1, 0), Math.PI / 2)
+    const x = gizmoAxisWorld(yawQuarter, 0)
+    expect(x[0]).toBeCloseTo(0, 6)
+    expect(x[2]).toBeCloseTo(-1, 6)
   })
 })

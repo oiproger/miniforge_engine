@@ -15,9 +15,20 @@ games are unchanged.
 - **Group transform**: with several entities selected, dragging a translate
   gizmo handle moves the whole selection by the same world delta (computed
   through parent matrices, so parented entities keep their local transforms).
-  The commit reports through `onEntitiesTransform`, producing a **single undo
-  step** labeled `Viewport transform`. Group delete already worked via the
-  multi-selection remove path.
+  Dragging a **rotate** handle turns the whole selection rigidly around a
+  **shared pivot** — the primary entity's world position — along the gizmo axis
+  (the primary node's parent-space axis, matching the drawn handle): every
+  member's world position orbits the pivot and its world orientation is
+  pre-multiplied by the rotation, then converted back to the local `'yxz'`
+  euler. Dragging a **scale** handle stretches the selection around the same
+  pivot: the primary's local scale ratio drives a world-axis factor applied to
+  member positions (about the pivot) and member local scales. Selection
+  members are the *topmost* selected entities; their descendants follow through
+  the hierarchy instead of being transformed twice (this also removes a
+  double-move when a parent and its child were both marquee-selected in the
+  earlier translate slice). The commit reports through `onEntitiesTransform`,
+  producing a **single undo step** labeled `Viewport transform`. Group delete
+  already worked via the multi-selection remove path.
 - **Snap to Ground** (viewport toolbar / palette): probes straight down from
   every selected entity — terrain heightmaps first (`raycastTerrain`), then
   scene meshes via the newly exposed `world.pickRay` — and places the entity on
@@ -80,18 +91,20 @@ prop and report results through `onCommandDone` (toast).
 
 ## Tests
 
-- `packages/editor-tools/src/commands.test.ts` (12 cases): ground offsets,
+- `packages/editor-tools/src/commands.test.ts` (21 cases): ground offsets,
   look-direction round-trips, orbit camera pose formula, terrain normals
-  (flat + ramp), euler-for-normal alignment incl. degenerate input.
+  (flat + ramp), euler-for-normal alignment incl. degenerate input; group-pivot
+  math — point rotation about a pivot (right-hand rule, axis points stay
+  fixed), per-axis pivot scaling, local scale factors, `'yxz'`
+  euler/quaternion round-trips, world-rotation composition with parent
+  compensation, and gizmo-axis world mapping.
 - `apps/editor/src/consoleLinks.test.ts` (4 cases): module-load id parsing,
   error-line name matching, non-error rejection.
-- Full suite: typecheck, lint, 142 Vitest tests, dev-server boot + interaction
+- Full suite: typecheck, lint, 151 Vitest tests, dev-server boot + interaction
   smoke (palette open/filter/run, toolbar buttons, toast `Snap to ground ·
   Player`, history enablement) — see PR notes for the environment limits.
 
 ## Known scope notes
 
-- Group gizmo currently covers translate; group rotate/scale around a shared
-  pivot is deliberately left for the next pass.
 - Align to Surface uses terrain normals; arbitrary-mesh normals require a
   raycast normal API in the renderer and are listed as future work.
