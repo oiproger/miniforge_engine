@@ -4,7 +4,7 @@ import { createEventGraphLifecycle } from '../../runtime/src/eventGraph'
 import { createDatabaseRuntime } from '../../runtime/src/database'
 import { compileEventGraphToScript } from './nativizeEventGraph'
 import type { EventGraphData } from '../../project-schema/src/eventGraph'
-import { test, expect } from 'vitest'
+import { test, expect, vi } from 'vitest'
 import { strFromU8, unzipSync } from 'fflate'
 import { makeProject, makeEntity } from '../../project-schema/src'
 import { buildGame, exportProject, importProject } from './index'
@@ -182,4 +182,84 @@ test('DB writes, reads and success pins match in interpreted and nativized graph
     create(api).onStart?.()
     expect(messages).toEqual([['old', 4], ['after', 12], ['status', true]])
   }
+})
+
+test('interpreted and native graphs keep math and state results across export', async () => {
+  const cases: { node: Omit<EventGraphData['nodes'][number], 'id' | 'x' | 'y'>; pin: string; expected: unknown }[] = [
+    { node: { type: 'math.op', config: { op: '*' }, inputs: { a: 12 } }, pin: 'result', expected: 12 },
+    { node: { type: 'math.clamp', inputs: { value: 5, min: -2, max: 0 } }, pin: 'result', expected: 0 },
+    { node: { type: 'math.random', inputs: { min: 0, max: 0 } }, pin: 'result', expected: 0 },
+    { node: { type: 'vars.get', inputs: { key: 'reading', fallback: 42 } }, pin: 'value', expected: null },
+    { node: { type: 'vars.get', inputs: { key: 'missing', fallback: 42 } }, pin: 'value', expected: 42 },
+    { node: { type: 'worldState.get', inputs: { key: 'absent' } }, pin: 'value', expected: 0 },
+  ]
+  for (const { node, pin, expected } of cases) {
+    const graph: EventGraphData = {
+      version: 1, variables: [], functions: [],
+      nodes: [
+        { id: 'start', type: 'event.start', x: 0, y: 0 },
+        { id: 'value', x: 0, y: 0, ...node },
+        { id: 'result', type: 'vars.set', x: 0, y: 0, inputs: { key: 'result' } },
+      ],
+      edges: [
+        { id: 'run', fromNode: 'start', fromPin: 'exec', toNode: 'result', toPin: 'exec' },
+        { id: 'value', fromNode: 'value', fromPin: pin, toNode: 'result', toPin: 'value' },
+      ],
+    }
+    const p = makeProject('Graph parity')
+    p.settings.export = { nativizeEventGraphs: true }
+    p.assets.push({ id: 'graph-parity', type: 'graph', name: 'Graph parity', data: JSON.stringify(graph), properties: {} })
+    const actor = makeEntity('Actor')
+    actor.components.push({ type: 'eventGraph', asset: 'graph-parity' })
+    p.scenes[0].entities.push(actor)
+    const build = await buildGame(p, 'web', async () => '// runtime')
+    expect(build.report.nativizedGraphs).toBe(1)
+    const { modules } = JSON.parse(strFromU8(build.files['project.json']))
+    const source = strFromU8(build.files[modules['graph-parity'].slice(2)])
+    const native = new Function(source.replace('export default function', 'return function'))() as (
+      api: GameAPI
+    ) => { onStart(): void }
+    const run = (create: (api: GameAPI) => { onStart?(): void }) => {
+      const vars: Record<string, unknown> = { reading: null }
+      const api = { vars, worldState: { get: (_key: string, fallback: unknown) => fallback } } as unknown as GameAPI
+      create(api).onStart?.()
+      return vars.result
+    }
+    expect(run((api) => createEventGraphLifecycle(graph, api)), node.type).toEqual(expected)
+    expect(run(native), node.type).toEqual(expected)
+  }
+})
+
+test('native random nodes reuse one sample per event, but redraw for the next event', async () => {
+  const graph: EventGraphData = {
+    version: 1, variables: [], functions: [],
+    nodes: [
+      { id: 'start', type: 'event.start', x: 0, y: 0 },
+      { id: 'draw', type: 'math.random', x: 0, y: 0 },
+      { id: 'store-first', type: 'vars.set', x: 0, y: 0, inputs: { key: 'first' } },
+      { id: 'store-second', type: 'vars.set', x: 0, y: 0, inputs: { key: 'second' } },
+    ],
+    edges: [
+      { id: 'a', fromNode: 'start', fromPin: 'exec', toNode: 'store-first', toPin: 'exec' },
+      { id: 'b', fromNode: 'store-first', fromPin: 'exec', toNode: 'store-second', toPin: 'exec' },
+      { id: 'c', fromNode: 'draw', fromPin: 'result', toNode: 'store-first', toPin: 'value' },
+      { id: 'd', fromNode: 'draw', fromPin: 'result', toNode: 'store-second', toPin: 'value' },
+    ],
+  }
+  const js = transformSync(compileEventGraphToScript(graph, 'Random').replace('export default function', 'const create = function'),
+    { loader: 'ts', sourcefile: 'graph.ts' }).code
+  const native = new Function(js + '\nreturn create')() as (api: GameAPI) => { onStart(): void }
+  const vars: Record<string, unknown> = {}
+  const random = vi.spyOn(Math, 'random')
+  try {
+    for (const create of [(api: GameAPI) => createEventGraphLifecycle(graph, api), native]) {
+      random.mockReset().mockReturnValueOnce(0.25).mockReturnValueOnce(0.75)
+      const runner = create({ vars } as unknown as GameAPI)
+      runner.onStart?.()
+      expect(vars).toEqual({ first: 0.25, second: 0.25 })
+      runner.onStart?.()
+      expect(vars).toEqual({ first: 0.75, second: 0.75 })
+      expect(random).toHaveBeenCalledTimes(2)
+    }
+  } finally { random.mockRestore() }
 })

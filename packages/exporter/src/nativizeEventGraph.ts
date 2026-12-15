@@ -49,12 +49,12 @@ function genPureOutput(ctx: ScopeCtx, node: GraphNode, pinId: string, depth: num
       return `_readVar(${lit(varId)})`
     }
     case 'vars.get':
-      return `(api.vars[String(${g('key', '')})] ?? ${g('fallback', 0)})`
+      return `((v) => v !== undefined ? v : ${g('fallback', 0)})(api.vars[String(${g('key', '')})])`
     case 'worldState.get':
-      return `api.worldState.get(String(${g('key', '')}), ${g('fallback', '')})`
+      return `api.worldState.get(String(${g('key', '')}), ${g('fallback', 0)})`
     case 'math.op': {
       const a = `Number(${g('a', 0)}) || 0`
-      const b = `Number(${g('b', 0)}) || 0`
+      const b = `Number(${g('b', 1)}) || 0`
       const op = String(node.config?.op ?? '+')
       if (op === '+') return `((${a}) + (${b}))`
       if (op === '-') return `((${a}) - (${b}))`
@@ -67,11 +67,11 @@ function genPureOutput(ctx: ScopeCtx, node: GraphNode, pinId: string, depth: num
       return `((${a}) + (${b}))`
     }
     case 'math.clamp':
-      return `Math.max(Number(${g('min', 0)}) || 0, Math.min(Number(${g('max', 1)}) || 1, Number(${g('value', 0)}) || 0))`
+      return `Math.max(Number(${g('min', 0)}) || 0, Math.min(_numberOr(${g('max', 1)}, 1), Number(${g('value', 0)}) || 0))`
     case 'math.lerp':
       return `((a, b, t) => a + (b - a) * t)(Number(${g('a', 0)}) || 0, Number(${g('b', 1)}) || 0, Number(${g('alpha', 0.5)}) || 0)`
     case 'math.random':
-      return `((mn, mx) => mn + Math.random() * (mx - mn))(Number(${g('min', 0)}) || 0, Number(${g('max', 1)}) || 1)`
+      return `_sampleOnce(_draws, ${lit(node.id)}, () => ((mn, mx) => mn + Math.random() * (mx - mn))(Number(${g('min', 0)}) || 0, _numberOr(${g('max', 1)}, 1)))`
     case 'logic.compare': {
       const a = g('a', 0), b = g('b', 0), op = String(node.config?.op ?? '==')
       if (op === '==') return `(${a} == ${b})`
@@ -556,12 +556,22 @@ export function compileEventGraphToScript(graph: EventGraphData, assetName: stri
     counter,
   })
 
+  const hasRandom = graph.nodes.some((node) => node.type === 'math.random')
+  // Each event node gets its own execution scope; continuations capture that scope.
+  const emitNode = (ctx: ScopeCtx, n: GraphNode, pin: string, indent: string) => {
+    const body = genFromPin(ctx, n.id, pin, hasRandom ? indent + '  ' : indent)
+    if (!hasRandom || !body) return body
+    return `${indent}{
+${indent}  const _draws = new Map<string, number>();
+${body}${indent}}
+`
+  }
   const emitEvents = (evType: string, pinBindings: [string, string][] = [], outPin = 'exec') => {
     let body = ''
     for (const n of graph.nodes) {
       if (n.type !== evType) continue
       const ctx = makeCtx(pinBindings.map(([pin, varName]) => [n.id + ':' + pin, varName]))
-      body += genFromPin(ctx, n.id, outPin, '      ', 0)
+      body += emitNode(ctx, n, outPin, '      ')
     }
     return body
   }
@@ -573,25 +583,25 @@ export function compileEventGraphToScript(graph: EventGraphData, assetName: stri
       const rpcName = String(n.inputs?.name || '').trim()
       if (!rpcName) continue
       const ctx = makeCtx([[n.id + ':sender', 'sender'], [n.id + ':payload', 'payload']])
-      const body = genFromPin(ctx, n.id, 'exec', '        ', 0)
+      const body = emitNode(ctx, n, 'exec', '        ')
       customSubs += `      _unsubs.push(api.net.onRpc(${lit(rpcName)}, (payload: any, sender: string) => {\n        if (_dead) return;\n${body}      }));\n`
       continue
     }
     if (n.type === 'event.peerJoin') {
       const ctx = makeCtx([[n.id + ':peerId', 'peerId']])
-      const body = genFromPin(ctx, n.id, 'exec', '        ', 0)
+      const body = emitNode(ctx, n, 'exec', '        ')
       customSubs += `      _unsubs.push(api.net.onPeerJoin((peerId: string) => {\n        if (_dead) return;\n${body}      }));\n`
       continue
     }
     if (n.type === 'event.netChat') {
       const ctx = makeCtx([[n.id + ':sender', '(msg.name || msg.sender)'], [n.id + ':text', 'msg.text']])
-      const body = genFromPin(ctx, n.id, 'exec', '        ', 0)
+      const body = emitNode(ctx, n, 'exec', '        ')
       customSubs += `      _unsubs.push(api.net.onChat((msg: any) => {\n        if (_dead) return;\n${body}      }));\n`
       continue
     }
     if (n.type === 'event.peerLeave') {
       const ctx = makeCtx([[n.id + ':peerId', 'peerId']])
-      const body = genFromPin(ctx, n.id, 'exec', '        ', 0)
+      const body = emitNode(ctx, n, 'exec', '        ')
       customSubs += `      _unsubs.push(api.net.onPeerLeave((peerId: string) => {\n        if (_dead) return;\n${body}      }));\n`
       continue
     }
@@ -599,7 +609,7 @@ export function compileEventGraphToScript(graph: EventGraphData, assetName: stri
     const evName = String(n.inputs?.eventName || '').trim()
     if (!evName) continue
     const ctx = makeCtx([[n.id + ':payload', 'payload']])
-    const body = genFromPin(ctx, n.id, 'exec', '        ', 0)
+    const body = emitNode(ctx, n, 'exec', '        ')
     customSubs += `      _unsubs.push(api.events.on(${lit(evName)}, (payload: any) => {\n        if (_dead) return;\n${body}      }));\n`
   }
 
@@ -609,8 +619,8 @@ export function compileEventGraphToScript(graph: EventGraphData, assetName: stri
     if (n.type !== 'event.inputAction') continue
     const action = String(n.inputs?.action || 'Interact')
     const key = lit(n.id)
-    const pressedBody = genFromPin(makeCtx(), n.id, 'pressed', '        ', 0)
-    const releasedBody = genFromPin(makeCtx(), n.id, 'released', '        ', 0)
+    const pressedBody = emitNode(makeCtx(), n, 'pressed', '        ')
+    const releasedBody = emitNode(makeCtx(), n, 'released', '        ')
     inputPolls += `      { const _dn = api.input.pressed(${lit(action)}); if (_dn !== (_inState.get(${key}) ?? false)) { _inState.set(${key}, _dn); if (_dn) {\n${pressedBody}      } else {\n${releasedBody}      } } }\n`
   }
 
@@ -652,7 +662,15 @@ export default function (api: any) {
     else _localVars.set(id, val);
     return val;
   };
-  const _eid = (raw: any) => String(raw ?? '').trim() || api.entity.id;
+  const _numberOr = (raw: any, fallback: number) => {
+    const n = Number(raw);
+    return Number.isNaN(n) ? fallback : n;
+  };
+${hasRandom ? `  const _sampleOnce = (draws: Map<string, number>, id: string, calculate: () => number) => {
+    if (!draws.has(id)) draws.set(id, calculate());
+    return draws.get(id)!;
+  };
+` : ''}  const _eid = (raw: any) => String(raw ?? '').trim() || api.entity.id;
   const _v3 = (v: any): [number, number, number] => Array.isArray(v) && v.length >= 3 ? [Number(v[0])||0, Number(v[1])||0, Number(v[2])||0] : [0, 0, 0];
   const _print = (value: any) => {
     const line = '[EventGraph:' + api.entity.name + '] ' +

@@ -140,3 +140,53 @@ test('an exported TS script receives a collision callback when a wall blocks the
   await expect(page.locator('output')).toContainText(/Coins\s+0/)
   await page.keyboard.up('KeyW')
 })
+
+test('standalone HUD displays the same graph result with and without native compilation', async ({ page }) => {
+  const { createTemplate } = await import('../../templates')
+  const { getScene } = await import('../../packages/project-schema/src')
+  const { buildGame } = await import('../../packages/exporter/src')
+  const { readFile } = await import('node:fs/promises')
+  const project = createTemplate('coin-rush')
+  project.assets.push({
+    id: 'sensor-graph', type: 'graph', name: 'Sensor graph', properties: {},
+    data: JSON.stringify({
+      version: 1, variables: [], functions: [],
+      nodes: [
+        { id: 'start', type: 'event.start', x: 0, y: 0 },
+        { id: 'scale', type: 'math.op', x: 0, y: 0, config: { op: '*' }, inputs: { a: 12 } },
+        { id: 'store', type: 'vars.set', x: 0, y: 0, inputs: { key: 'reading' } },
+      ],
+      edges: [
+        { id: 'run', fromNode: 'start', fromPin: 'exec', toNode: 'store', toPin: 'exec' },
+        { id: 'result', fromNode: 'scale', fromPin: 'result', toNode: 'store', toPin: 'value' },
+      ],
+    }),
+  })
+  getScene(project).entities.find((entity) => entity.id === 'player')!
+    .components.push({ type: 'eventGraph', asset: 'sensor-graph' })
+  project.ui.push({ id: 'sensor-value', type: 'counter', text: 'Reading', variable: 'reading', x: 5, y: 20 })
+  const errors: string[] = []
+  page.on('pageerror', (err) => errors.push(err.message))
+  for (const nativizeEventGraphs of [false, true]) {
+    const prefix = '/sensor-' + (nativizeEventGraphs ? 'native' : 'interpreted') + '/'
+    project.settings.export = { ...project.settings.export, nativizeEventGraphs }
+    const { files, report } = await buildGame(project, 'web', (name) =>
+      readFile('apps/editor/public/engine/' + name, 'utf8'),
+    )
+    expect(report.nativizedGraphs).toBe(Number(nativizeEventGraphs))
+    await page.route('**' + prefix + '**', (route) => {
+      const key = new URL(route.request().url()).pathname.slice(prefix.length) || 'index.html'
+      const bytes = files[key]
+      const types: Record<string, string> = { js: 'text/javascript', json: 'application/json', css: 'text/css' }
+      return route.fulfill({
+        status: bytes ? 200 : 404,
+        body: bytes ? Buffer.from(bytes) : undefined,
+        contentType: types[key.split('.').at(-1) ?? ''] ?? 'text/html',
+      })
+    })
+    await page.goto(prefix)
+    await page.getByRole('button', { name: 'Play', exact: true }).click()
+    await expect(page.getByText('Reading 12', { exact: true })).toBeVisible()
+  }
+  expect(errors).toEqual([])
+})

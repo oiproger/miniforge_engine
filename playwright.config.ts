@@ -1,5 +1,4 @@
 import { defineConfig } from '@playwright/test'
-import { existsSync } from 'node:fs'
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -10,8 +9,8 @@ export default defineConfig({
     baseURL: 'http://127.0.0.1:4179',
     viewport: { width: 1440, height: 900 },
     launchOptions: {
-      executablePath:
-        process.env.CHROMIUM_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined),
+      // Use the browser version Playwright installed unless explicitly overridden.
+      executablePath: process.env.CHROMIUM_PATH || undefined,
       args: ['--enable-webgl', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
     },
     screenshot: 'only-on-failure',

@@ -142,7 +142,8 @@ export function createEventGraphLifecycle(
       case 'math.clamp': {
         const v = Number(get('value', 0)) || 0
         const mn = Number(get('min', 0)) || 0
-        const mx = Number(get('max', 1)) || 1
+        const parsedMax = Number(get('max', 1))
+        const mx = Number.isNaN(parsedMax) ? 1 : parsedMax
         return { result: Math.max(mn, Math.min(mx, v)) }
       }
       case 'math.lerp': {
@@ -153,7 +154,8 @@ export function createEventGraphLifecycle(
       }
       case 'math.random': {
         const mn = Number(get('min', 0)) || 0
-        const mx = Number(get('max', 1)) || 1
+        const parsedMax = Number(get('max', 1))
+        const mx = Number.isNaN(parsedMax) ? 1 : parsedMax
         return { result: mn + Math.random() * (mx - mn) }
       }
       case 'logic.compare': {
