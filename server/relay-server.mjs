@@ -14,7 +14,9 @@ const MAX_BUFFER_BYTES = MAX_PACKET_BYTES + 32
 const MAX_MESSAGES_PER_SECOND = 180
 const ROOM_RE = /^[a-zA-Z0-9_.-]{1,80}$/
 const PEER_RE = /^[a-zA-Z0-9_.:-]{1,100}$/
-const TYPES = new Set(['join', 'leave', 'ping', 'pong', 'rpc', 'snapshot', 'world-state', 'chat', 'signal'])
+const TYPES = new Set(['join', 'leave', 'ping', 'pong', 'rpc', 'snapshot', 'world-state', 'chat', 'signal', 'list-rooms', 'room-list'])
+const LOBBY_META_MS = 10 * 60 * 1000
+const pwHash = (pw) => crypto.createHash('sha256').update(String(pw)).digest('hex')
 
 function frame(opcode, payload = Buffer.alloc(0)) {
   const len = payload.length
@@ -26,6 +28,9 @@ const encoded = (obj) => frame(1, Buffer.from(JSON.stringify(obj), 'utf8'))
 
 export function createRelayServer({ token = process.env.MINIFORGE_RELAY_TOKEN || '', maxPeersPerRoom = 32 } = {}) {
   const rooms = new Map()
+  // Lobby metadata registered by the first joiner of a room (v3.2 Lobby QoL).
+  // Only the server trusts it: capacity and passwords are enforced before membership.
+  const meta = new Map()
   const clients = new Set()
   const send = (c, pkt) => {
     if (c.closed || !c.socket.writable || c.socket.writableLength > MAX_BUFFER_BYTES * 4) return
@@ -37,8 +42,30 @@ export function createRelayServer({ token = process.env.MINIFORGE_RELAY_TOKEN ||
       send(c, pkt)
     }
   }
-  const peerList = (room) => [...(rooms.get(room)?.values() || [])].map(({ peerId, name }) => ({ id: peerId, name }))
-  const notifyPeers = (room) => broadcast(room, { type: 'peer-list', from: 'server', room, ts: Date.now(), payload: { peers: peerList(room).map(p => p.id), members: peerList(room) } })
+  const peerList = (room) => [...(rooms.get(room)?.values() || [])].map(({ peerId, name, since }) => ({ id: peerId, name, since }))
+  const roomCapacity = (room) => Math.max(1, Math.min(512, Number(meta.get(room)?.maxPlayers) || maxPeersPerRoom))
+  const publicRooms = () => {
+    const list = []
+    for (const [room, members] of rooms) {
+      const m = meta.get(room)
+      if (m && m.public === false) continue
+      list.push({
+        room,
+        name: String(m?.name || room).slice(0, 60),
+        game: String(m?.game || '').slice(0, 60),
+        players: members.size,
+        maxPlayers: roomCapacity(room),
+        hasPassword: Boolean(m?.passwordHash),
+      })
+    }
+    return list
+  }
+  // Forget metadata for rooms that stayed empty past the TTL (last member already left).
+  setInterval(() => {
+    const now = Date.now()
+    for (const [room, m] of meta) if (!rooms.has(room) && now - m.ts > LOBBY_META_MS) meta.delete(room)
+  }, 60_000).unref()
+  const notifyPeers = (room) => broadcast(room, { type: 'peer-list', from: 'server', room, ts: Date.now(), payload: { peers: peerList(room).map(p => p.id), members: peerList(room), hostId: meta.get(room)?.creator || '' } })
   const remove = (c) => {
     if (c.closed) return
     c.closed = true
@@ -71,14 +98,51 @@ export function createRelayServer({ token = process.env.MINIFORGE_RELAY_TOKEN ||
       if (!ROOM_RE.test(room) || !PEER_RE.test(peerId) || (token && pkt.payload?.token !== token)) return close(c, 1008)
       let members = rooms.get(room)
       if (!members) { members = new Map(); rooms.set(room, members) }
-      if (members.has(peerId) || members.size >= maxPeersPerRoom) return close(c, 1008)
+      // Lobby QoL: the first joiner registers room metadata; later joins are
+      // validated against it (capacity + password) before gaining membership.
+      let registered = false
+      if (!meta.has(room)) {
+        const lobby = pkt.payload?.lobby
+        meta.set(room, {
+          name: lobby && typeof lobby.name === 'string' ? lobby.name.slice(0, 60) : room,
+          game: lobby && typeof lobby.game === 'string' ? lobby.game.slice(0, 60) : '',
+          maxPlayers: lobby ? Number(lobby.maxPlayers) || maxPeersPerRoom : maxPeersPerRoom,
+          passwordHash: lobby && typeof lobby.password === 'string' && lobby.password ? pwHash(lobby.password) : '',
+          public: lobby ? lobby.public !== false : true,
+          // The room creator stays authoritative for lobby state even when a
+          // later joiner has a lexicographically smaller peer ID.
+          creator: peerId,
+          ts: Date.now(),
+        })
+        registered = true
+      }
+      if (members.has(peerId)) return close(c, 1008)
+      if (members.size >= roomCapacity(room)) {
+        send(c, { type: 'join-denied', from: 'server', room, ts: Date.now(), payload: { reason: 'full', maxPlayers: roomCapacity(room) } })
+        return close(c, 1008)
+      }
+      const m = meta.get(room)
+      // The registering joiner defines the room and is trusted with its own password.
+      if (m?.passwordHash && !registered) {
+        const supplied = typeof pkt.payload?.password === 'string' ? pkt.payload.password : ''
+        if (pwHash(supplied) !== m.passwordHash) {
+          send(c, { type: 'join-denied', from: 'server', room, ts: Date.now(), payload: { reason: 'password' } })
+          return close(c, 1008)
+        }
+      }
+      if (m) m.ts = Date.now()
       c.room = room
       c.peerId = peerId
       c.name = typeof pkt.payload?.name === 'string' ? pkt.payload.name.slice(0, 60) : peerId
+      c.since = Math.round((performance.timeOrigin + performance.now()) * 1000)
       members.set(peerId, c)
       // Tell existing players about new player, and give newcomer an authoritative roster.
-      broadcast(room, { type: 'join', from: peerId, room, ts: Date.now(), payload: { name: c.name, webrtc: Boolean(pkt.payload?.webrtc) } }, c)
-      send(c, { type: 'peer-list', from: 'server', room, ts: Date.now(), payload: { peers: peerList(room).map(p => p.id), members: peerList(room) } })
+      broadcast(room, { type: 'join', from: peerId, room, ts: Date.now(), payload: { name: c.name, webrtc: Boolean(pkt.payload?.webrtc), since: c.since } }, c)
+      send(c, { type: 'peer-list', from: 'server', room, ts: Date.now(), payload: { peers: peerList(room).map(p => p.id), members: peerList(room), hostId: m?.creator || '' } })
+      return
+    }
+    if (pkt.type === 'list-rooms') {
+      send(c, { type: 'room-list', from: 'server', room: '', ts: Date.now(), payload: { rooms: publicRooms() } })
       return
     }
     if (!c.room || pkt.room !== c.room || pkt.from !== c.peerId) return close(c, 1008)
@@ -88,6 +152,11 @@ export function createRelayServer({ token = process.env.MINIFORGE_RELAY_TOKEN ||
     broadcast(c.room, { ...pkt, from: c.peerId, room: c.room }, c)
   }
   const server = http.createServer((req, res) => {
+    if (req.url === '/rooms') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify({ rooms: publicRooms() }))
+      return
+    }
     if (req.url !== '/health' && req.url !== '/') { res.writeHead(404); res.end(); return }
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
     res.end(JSON.stringify({ service: 'miniforge-relay', clients: clients.size, rooms: rooms.size }))
@@ -102,7 +171,7 @@ export function createRelayServer({ token = process.env.MINIFORGE_RELAY_TOKEN ||
     }
     const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
-    const c = { socket, peerId: '', room: '', name: '', closed: false, buffer: Buffer.alloc(0), rate: 0, rateAt: Date.now() }
+    const c = { socket, peerId: '', room: '', name: '', since: 0, closed: false, buffer: Buffer.alloc(0), rate: 0, rateAt: Date.now() }
     clients.add(c)
     const parseChunk = (chunk) => {
       if (c.closed) return
