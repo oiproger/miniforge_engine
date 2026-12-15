@@ -48,6 +48,7 @@ vi.mock('./overlay', () => ({
     render() {}
     dispose() {}
     close() {}
+    attachLobby() {}
   },
   translate: () => '',
 }))
