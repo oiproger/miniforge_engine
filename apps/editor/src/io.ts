@@ -1,4 +1,4 @@
-import { serializeProject, validateProject, type Project } from '../../../packages/project-schema/src'
+import { parseProject, serializeProject, validateProject, type Project } from '../../../packages/project-schema/src'
 
 let db: Promise<IDBDatabase> | undefined
 let linkedPath: string | null = null
@@ -10,11 +10,21 @@ function tauriInvoke(): ((cmd: string, args?: Record<string, unknown>) => Promis
 }
 
 function database() {
-  return (db ??= new Promise((resolve, reject) => {
+  return (db ??= new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open('miniforge-studio', 1)
     req.onupgradeneeded = () => req.result.createObjectStore('projects')
-    req.onsuccess = () => resolve(req.result)
+    req.onsuccess = () => {
+      const connection = req.result
+      connection.onclose = connection.onversionchange = () => {
+        connection.close()
+        db = undefined
+      }
+      resolve(connection)
+    }
     req.onerror = () => reject(req.error)
+  }).catch((error) => {
+    db = undefined
+    throw error
   }))
 }
 
@@ -36,7 +46,7 @@ export async function openProjectFromDisk(): Promise<{ project: Project; label: 
   if (invoke) {
     const res = (await invoke('open_project_file')) as [string, string] | null
     if (!res) return null
-    const project = validateProject(JSON.parse(res[1]))
+    const project = parseProject(res[1])
     linkedPath = res[0]
     linkedFileHandle = null
     return { project, label: res[0] }
@@ -50,7 +60,7 @@ export async function openProjectFromDisk(): Promise<{ project: Project; label: 
     if (!handle) return null
     const file = await handle.getFile()
     const text = await file.text()
-    const project = validateProject(JSON.parse(text))
+    const project = parseProject(text)
     linkedFileHandle = handle
     linkedPath = null
     return { project, label: handle.name }
@@ -103,6 +113,7 @@ export async function restore() {
 }
 
 export async function persist(project: Project) {
+  validateProject(project)
   const tx = (await database()).transaction('projects', 'readwrite')
   tx.objectStore('projects').put(project, 'current')
   return new Promise<void>((resolve, reject) => {

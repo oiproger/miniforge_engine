@@ -320,7 +320,7 @@ function App() {
       current = false
       clearTimeout(id)
     }
-  }, [p, ready])
+  }, [p, ready, hasSessionProject])
   useEffect(() => {
     if (notice) {
       const id = setTimeout(() => say(''), 4200)
@@ -379,7 +379,6 @@ function App() {
   }
   async function save(forcePick = false) {
     try {
-      await persist(p)
       if (canSaveToDisk()) {
         const path = await saveProjectToDisk(p, forcePick)
         if (!path) return
@@ -396,7 +395,6 @@ function App() {
   }
   async function saveArchive() {
     try {
-      await persist(p)
       if (!(await download(exportProject(p), p.name + '.miniforge'))) return
       note('Exported archive: ' + p.name + '.miniforge')
     } catch (e) {

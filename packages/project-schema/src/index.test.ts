@@ -106,3 +106,22 @@ describe('versioned scene format', () => {
     expect(validateProject(p)).toBe(p)
   })
 })
+
+it.each([
+  ['graph', '{'],
+  ['graph', '{"nodes":[],"edges":[{"id":"dangling","fromNode":"deleted"}]}'],
+  ['graph', '{"nodes":[],"edges":[],"functions":[{"id":"bad"}]}'],
+  ['sequence', '{"tracks":[{"id":"broken"}]}'],
+  ['dialogue', '{"nodes":null}'],
+  ['plugin', '{"enabled":true}'],
+] as const)('rejects damaged %s data with the asset name before saving', (type, data) => {
+  const project = makeProject()
+  project.assets.push({ id: 'resource', name: 'My resource', type, data, properties: {} })
+  expect(() => serializeProject(project)).toThrow('My resource')
+})
+
+it('preserves older graph assets without optional sections and reads a UTF-8 BOM', () => {
+  const project = makeProject()
+  project.assets.push({ id: 'old', name: 'Legacy', type: 'graph', data: '{"nodes":[],"edges":[]}', properties: {} })
+  expect(parseProject('\uFEFF' + serializeProject(project))).toEqual(project)
+})

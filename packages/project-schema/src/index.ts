@@ -450,6 +450,52 @@ function validateEntities(entities: Entity[]): void {
     path.forEach((id) => checked.add(id))
   }
 }
+// Fail at the file boundary before a forgiving editor parser can replace damaged work.
+function validateStructuredAsset(asset: Asset) {
+  if (!['graph', 'dialogue', 'sequence', 'plugin'].includes(asset.type)) return
+  const label = asset.type + ' ' + asset.name
+  let data
+  try { data = JSON.parse(asset.data) }
+  catch { throw new Error('Invalid JSON in ' + label) }
+  need(record(data), label)
+  if (asset.type === 'plugin') {
+    need(typeof data.code === 'string', label + ' code')
+    return
+  }
+  if (asset.type === 'sequence') {
+    table(data.tracks, label + ' track')
+    for (const track of data.tracks) {
+      table(track.keyframes, label + ' keyframe')
+      for (const key of track.keyframes) need(Number.isFinite(key.time), label + ' keyframe time')
+    }
+    return
+  }
+  function checkNodes(group: Record<string, any>) {
+    const ids = table(group.nodes, label + ' node')
+    for (const node of group.nodes) need(typeof node.type === 'string', label + ' node type')
+    if (asset.type !== 'graph') return
+    table(group.edges, label + ' edge')
+    for (const edge of group.edges) {
+      need(ids.has(edge.fromNode) && ids.has(edge.toNode) &&
+        typeof edge.fromPin === 'string' && typeof edge.toPin === 'string', label + ' connection ' + edge.id)
+    }
+  }
+  checkNodes(data)
+  if (asset.type === 'dialogue') {
+    if (data.quests !== undefined) table(data.quests, label + ' quest')
+    return
+  }
+  if (data.variables !== undefined) table(data.variables, label + ' variable')
+  if (data.functions !== undefined) {
+    table(data.functions, label + ' function')
+    for (const fn of data.functions) {
+      checkNodes(fn)
+      table(fn.inputs, label + ' input')
+      table(fn.outputs, label + ' output')
+    }
+  }
+}
+
 export function validateProject(input: unknown): Project {
   need(record(input) && input.version === 1, 'unsupported schema version')
   need(typeof input.name === 'string' && typeof input.id === 'string', 'missing project identity')
@@ -473,6 +519,7 @@ export function validateProject(input: unknown): Project {
         record(asset.properties),
       'invalid asset ' + asset.id,
     )
+    validateStructuredAsset(asset)
     if (asset.type === 'json') JSON.parse(asset.data)
     if (asset.type === 'db') {
       const problem = dbNameProblem(input.assets, asset.id, asset.name)
@@ -518,7 +565,7 @@ export function validateProject(input: unknown): Project {
 }
 export const serializeProject = (project: Project): string =>
   JSON.stringify(validateProject(project), null, 2)
-export const parseProject = (json: string): Project => validateProject(JSON.parse(json))
+export const parseProject = (json: string): Project => validateProject(JSON.parse(json.replace(/^\uFEFF/, '')))
 
 export function subtree(scene: Scene, id: string): Entity[] {
   const children = new Map<string, Entity[]>()

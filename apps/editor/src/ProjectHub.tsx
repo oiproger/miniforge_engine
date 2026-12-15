@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   Anvil,
   FolderOpen,
@@ -86,8 +86,7 @@ export async function captureProjectThumbnail(project: Project, width = 420, hei
       }
       w.camera.fov = 46
       w.setGrid(true, -0.01)
-      // Give async textures/models a short tick to load, then render 2 frames
-      await new Promise((r) => setTimeout(r, 120))
+      await w.ready()
       w.render()
       await new Promise((r) => requestAnimationFrame(() => r(undefined)))
       w.render()
@@ -154,10 +153,9 @@ export function ProjectHub({
   const [selectedTpl, setSelectedTpl] = useState<TemplateId>('empty')
   const [newName, setNewName] = useState('My 3D Game')
   const [newDesc, setNewDesc] = useState('')
-  const mountedRef = useRef(true)
 
   useEffect(() => {
-    mountedRef.current = true
+    let mounted = true
     ;(async () => {
       // Generate current project thumbnail if needed
       if (canResume && currentProject) {
@@ -165,12 +163,12 @@ export function ProjectHub({
           setCurrentThumb(currentProject.thumbnail)
         } else {
           const url = await captureProjectThumbnail(currentProject)
-          if (mountedRef.current) setCurrentThumb(url)
+          if (mounted) setCurrentThumb(url)
         }
       }
       // Sequentially generate screenshots for examples that don't have an embedded thumbnail
       for (const ex of examples) {
-        if (!mountedRef.current) break
+        if (!mounted) break
         if (ex.project.thumbnail) {
           setThumbs((prev) => ({ ...prev, [ex.fileKey]: ex.project.thumbnail! }))
           continue
@@ -182,13 +180,13 @@ export function ProjectHub({
         }
         const url = await captureProjectThumbnail(ex.project)
         thumbCache.set(ex.fileKey, url)
-        if (mountedRef.current) {
+        if (mounted) {
           setThumbs((prev) => ({ ...prev, [ex.fileKey]: url }))
         }
       }
     })()
     return () => {
-      mountedRef.current = false
+      mounted = false
     }
   }, [examples, canResume, currentProject?.id, currentProject?.thumbnail])
 

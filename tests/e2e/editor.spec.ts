@@ -119,3 +119,20 @@ test('Coin Rush preview plays in an isolated frame and native profiles include b
     ])
   }
 })
+
+test('archive download still works when local autosave is unavailable', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'indexedDB', { get() { throw new Error('Storage unavailable') } })
+  })
+  await page.goto('/editor/')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await button('New Project').click()
+  await page.getByPlaceholder('Project name', { exact: true }).fill('Recovered')
+  await button('Create Project').click()
+  await expect(page.getByText('Save failed', { exact: true })).toBeVisible()
+  await button('File').click()
+  const pending = page.waitForEvent('download')
+  await button('Export archive (.miniforge)').click()
+  const archive = unzipSync(await readFile(await (await pending).path()))
+  expect(JSON.parse(strFromU8(archive['project.json'])).name).toBe('Recovered')
+})
