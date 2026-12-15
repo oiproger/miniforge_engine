@@ -10,6 +10,7 @@ import { SoundSynth } from './SoundSynth'
 import { DbEditor } from './DbEditor'
 import { dbNameProblem } from '../../../packages/project-schema/src'
 import { DialogueEditor } from './DialogueEditor'
+import { applyAtmosphere, atmospherePresetNames, atmosphereSwatch } from './atmospherePresets'
 import { SequencerEditor } from './SequencerEditor'
 import { makeDefaultEventGraph } from '../../../packages/project-schema/src'
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
@@ -286,6 +287,18 @@ function Settings({ p, edit }: { p: Project; edit: Edit }) {
       </SettingsGroup>
 
       <SettingsGroup title="Atmosphere & Sky" open>
+        <div className="mf-presets mf-atmo-presets">
+          {atmospherePresetNames.map((k) => (
+            <button
+              key={k}
+              title={'1-click look: environment + sky + fog + post-fx'}
+              onClick={() => edit((n) => applyAtmosphere(getScene(n).environment, k))}
+            >
+              <span className="mf-atmo-swatch" style={{ background: atmosphereSwatch(k) }} aria-hidden />
+              {k}
+            </button>
+          ))}
+        </div>
         <div className="mf-presets">
           {Object.keys(presets).map((k) => (
             <button key={k} onClick={() => edit((n) => Object.assign(getScene(n).environment, presets[k]))}>
