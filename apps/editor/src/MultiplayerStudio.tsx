@@ -205,6 +205,24 @@ export function MultiplayerStudio({
                 <span><strong>Auto-start embedded LAN server</strong> (Desktop builds auto-host WebSocket + UDP LAN discovery with zero Node.js)</span>
               </label>
 
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, padding: '8px 10px', borderRadius: 8, background: '#141a22', border: '1px solid var(--border)' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg.lobbyUI)}
+                  onChange={(e) => patchCfg({ lobbyUI: e.target.checked })}
+                />
+                <span><strong>Built-in Lobby UI</strong> (v3.2 server browser with Create / Join / Ready / Start, shown on the menu screen; also callable via <code>api.net.showLobby()</code>)</span>
+              </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, padding: '8px 10px', borderRadius: 8, background: '#141a22', border: '1px solid var(--border)' }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.lobbyPublic !== false}
+                  onChange={(e) => patchCfg({ lobbyPublic: e.target.checked })}
+                />
+                <span><strong>Public room discovery</strong> (rooms created by the built-in lobby appear in the server browser; uncheck for invite-only rooms)</span>
+              </label>
+
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
                 <span style={{ color: 'var(--muted)' }}>Network Tick Rate ({cfg.tickRate ?? 20} Hz)</span>
                 <input
