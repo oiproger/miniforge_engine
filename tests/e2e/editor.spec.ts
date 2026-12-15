@@ -98,7 +98,7 @@ test('Coin Rush preview plays in an isolated frame and native profiles include b
   await page.getByRole('button', { name: 'Steamworks & Debug Panel', exact: true }).click()
   await page.getByRole('checkbox', { name: /Enable Steamworks in desktop exports/ }).check()
   await page.getByRole('button', { name: 'Save Steam Settings', exact: true }).click()
-  for (const target of ['linux', 'windows']) {
+  for (const target of ['linux', 'windows', 'macos']) {
     await page.getByRole('button', { name: 'Export', exact: true }).click()
     await page.getByLabel('Build profile').selectOption(target)
     const pending = page.waitForEvent('download')
@@ -114,9 +114,9 @@ test('Coin Rush preview plays in an isolated frame and native profiles include b
     expect(strFromU8(files['steam-depot.mjs'])).toContain('custom-protocol,steamworks')
     expect(JSON.parse(strFromU8(files['package.json'])).scripts.build).toBe('node steam-depot.mjs')
     expect(files['steam_appid.txt']).toBeUndefined()
-    expect(JSON.parse(strFromU8(files['src-tauri/tauri.conf.json'])).bundle.targets).toEqual([
-      target === 'linux' ? 'deb' : 'nsis',
-    ])
+    expect(JSON.parse(strFromU8(files['src-tauri/tauri.conf.json'])).bundle.targets).toEqual(
+      target === 'macos' ? ['app', 'dmg'] : [target === 'linux' ? 'deb' : 'nsis'],
+    )
   }
 })
 

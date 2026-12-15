@@ -7,6 +7,10 @@ export class Vector3 {
     public y = 0,
     public z = 0,
   ) {}
+  // Older camera scripts use tuple indexing alongside the mutable vector API.
+  get 0() { return this.x }
+  get 1() { return this.y }
+  get 2() { return this.z }
   set(x: number, y: number, z: number) {
     this.x = x
     this.y = y

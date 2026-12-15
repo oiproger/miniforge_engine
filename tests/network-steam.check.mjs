@@ -314,3 +314,44 @@ test('native Steam IPC refreshes members and sends snapshots to lobby peers', as
     globalThis.window = previousWindow
   }
 })
+
+test('late join observes the elected host and switching rooms cancels delayed RPCs', async () => {
+  globalThis.window = globalThis
+  const { server, url } = await start()
+  const a = new NetManager(), b = new NetManager()
+  a.peerId = 'alpha'
+  b.peerId = 'beta'
+  const roles = [], messages = []
+  b.onPeerJoin(id => roles.push([id, b.isHost]))
+  b.onRpc('obsolete', value => messages.push(value))
+  try {
+    const options = { mode: 'client-server-ws', url, room: 'first' }
+    assert.ok(await a.connect(options))
+    assert.ok(await b.connect(options))
+    assert.deepEqual(roles, [['alpha', false]])
+    b.setSimulation(600, 0)
+    a.rpc('obsolete', 'first room', 'beta')
+    await sleep(80)
+    assert.ok(await b.connect({ ...options, room: 'second' }))
+    await sleep(360)
+    assert.deepEqual(messages, [])
+    assert.deepEqual(b.getPeers().map(p => p.id), ['beta'])
+  } finally { a.disconnect(); b.disconnect(); await closeServer(server) }
+})
+
+test('failed LAN room admission stops the native listener and reports failure', async () => {
+  globalThis.window = globalThis
+  const calls = []
+  const net = new NetManager()
+  globalThis.__TAURI__ = { core: { invoke: async cmd => {
+    calls.push(cmd)
+    if (cmd === 'lan_start_server') return { url: 'invalid URL', started: true }
+    return true
+  } } }
+  try {
+    assert.equal(await net.hostLan(), null)
+    assert.deepEqual(calls, ['lan_start_server', 'lan_stop_server'])
+    assert.equal(net.connected, false)
+    assert.match(net.lastError, /WebSocket/)
+  } finally { net.disconnect(); delete globalThis.__TAURI__ }
+})

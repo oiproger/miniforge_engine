@@ -523,7 +523,10 @@ export async function startGame(
         entityVarListeners.set(mapKey, set)
       }
       set.add(handler)
-      return () => set!.delete(handler)
+      return () => {
+        set.delete(handler)
+        if (!set.size && entityVarListeners.get(mapKey) === set) entityVarListeners.delete(mapKey)
+      }
     },
     hostLan: (opts?: any) => net.hostLan({ gameName: project.name, ...opts }),
     stopLan: () => net.stopLan(),
@@ -692,6 +695,10 @@ export async function startGame(
     },
     set eyeHeight(v: number) {
       eyeHeight = Math.max(0.2, v)
+    },
+    setPosition(target) {
+      if (Array.isArray(target)) world.camera.position.fromArray(target)
+      else world.camera.position.copy(target)
     },
     lookAt(target: Vec3 | Vector3) {
       const vec = Array.isArray(target) ? new Vector3().fromArray(target) : target
@@ -937,7 +944,7 @@ export async function startGame(
   const db = createDatabaseRuntime(project.assets, emit)
   const dialogueRuntime = createDialogueRuntime(project, () => lastApi!)
   const sequencerPlayer = new SequencerPlayer(project, () => lastApi!)
-  const pluginHost = new RuntimePluginHost(project)
+  const pluginHost = new RuntimePluginHost(project, options.scripts)
   const steamSaveName = (key: string) => encodeURIComponent(key) + '.json'
   const savePlatform: GameOptions['platform'] = steamReady ? {
     ...platform,
@@ -1093,6 +1100,7 @@ export async function startGame(
   }
   function stepAnimMachines(dt: number) {
     for (const [entId, st] of animMachines.entries()) {
+      if (!active(entId)) continue
       st.stateTime += dt
       const animInfo = world.getAnimationState(entId)
       const normTime = animInfo && animInfo.duration > 0 ? animInfo.time / animInfo.duration : st.stateTime
@@ -1202,6 +1210,8 @@ export async function startGame(
       clearTriggerPairsFor(key)
       tweens.killOwner(key)
       navAgents.delete(key)
+      animMachines.delete(key)
+      remoteNetTargets.delete(key)
       lastSentEntityActive.delete(key)
       lastSentEntityVars.delete(key)
       trackedEntityVarKeys.delete(key)
@@ -1435,19 +1445,23 @@ export async function startGame(
       revision === generation &&
       registered.has(entity.id) &&
       !destroying.has(entity.id)
+    function track(off: () => void) {
+      let group = subscriptions.get(entity.id)
+      if (!group) subscriptions.set(entity.id, (group = new Set()))
+      group.add(off)
+      return () => {
+        if (!group.delete(off)) return false
+        off()
+        return true
+      }
+    }
+    function scoped<T extends unknown[]>(handler: (...args: T) => void) {
+      return (...args: T) => {
+        if (alive() && active(entity.id)) handler(...args)
+      }
+    }
     const scopedEvents: GameAPI['events'] = {
-      on(name, handler) {
-        const off = events.on(name, (payload) => {
-          if (alive() && active(entity.id)) handler(payload)
-        })
-        let group = subscriptions.get(entity.id)
-        if (!group) subscriptions.set(entity.id, (group = new Set()))
-        group.add(off)
-        return () => {
-          group.delete(off)
-          return off()
-        }
-      },
+      on: (name, handler) => track(events.on(name, scoped(handler))),
       emit,
     }
 
@@ -1457,8 +1471,19 @@ export async function startGame(
       transform: object,
       params: c.params || {},
       input,
-      net: netAPI,
-      steam: steamAPI,
+      net: {
+        ...netAPI,
+        onRpc: (name, fn) => track(netAPI.onRpc(name, scoped(fn))),
+        onPeerJoin: fn => track(netAPI.onPeerJoin(scoped(fn))),
+        onPeerLeave: fn => track(netAPI.onPeerLeave(scoped(fn))),
+        onChat: fn => track(netAPI.onChat(scoped(fn))),
+        onEntityVarChange: (id, key, fn) => track(netAPI.onEntityVarChange(id, key, scoped(fn))),
+      },
+      steam: {
+        ...steamAPI,
+        onLobbyInvite: fn => track(steamAPI.onLobbyInvite(scoped(fn))),
+        onLobbyChanged: fn => track(steamAPI.onLobbyChanged(scoped(fn))),
+      },
       events: scopedEvents,
       vars,
       platform,
@@ -1749,8 +1774,15 @@ export async function startGame(
     busy = true
     try {
       unloading = true
+      if (dialogueRuntime.isOpen()) dialogueRuntime.stop()
+      sequencerPlayer.stop()
       lifecycle.clear()
+      lastApi = undefined
+      animMachines.clear()
+      navAgents.clear()
+      trackedEntityVarKeys.clear()
       events.clear()
+      for (const group of subscriptions.values()) for (const off of group) off()
       subscriptions.clear()
       registered.clear()
       toStart.clear()
@@ -2287,9 +2319,17 @@ export async function startGame(
     platform.gameplayStop()
     quiet()
     tweens.clear()
-    audioEngine.dispose()
+    if (dialogueRuntime.isOpen()) dialogueRuntime.stop()
+    sequencerPlayer.stop()
     pluginHost.dispose(lastApi)
     lifecycle.clear()
+    audioEngine.dispose()
+    for (const group of subscriptions.values()) for (const off of group) off()
+    subscriptions.clear()
+    animMachines.clear()
+    navAgents.clear()
+    serviceRegistry.clear()
+    lastApi = undefined
     events.clear()
     physics?.dispose()
     touchCtrl.dispose()

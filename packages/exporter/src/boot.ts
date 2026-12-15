@@ -48,8 +48,7 @@ export async function boot(run: typeof startGame, platformFactory: (id: string) 
       try {
         scripts[id] = await import(/* @vite-ignore */ url)
       } catch (error) {
-        console.error('Script ' + id, error)
-        if (preview) parent.postMessage({ error: 'Script ' + id + ': ' + String(error) }, '*')
+        throw new Error('Cannot load game module ' + id + ': ' + String(error))
       }
     }
     const physics = config.physics ? (await import(/* @vite-ignore */ config.physics)).default : undefined
@@ -85,14 +84,13 @@ export async function boot(run: typeof startGame, platformFactory: (id: string) 
       })
       parent.postMessage({ type: 'miniforge:ready' }, '*')
       const metrics = setInterval(() => parent.postMessage({ stats: session.stats }, '*'), 750)
-      window.addEventListener('pagehide', () => clearInterval(metrics), { once: true })
+      window.addEventListener('pagehide', event => { if (!event.persisted) clearInterval(metrics) })
     }
     window.addEventListener(
       'pagehide',
       (e) => {
         if (!e.persisted) session.dispose()
       },
-      { once: true },
     )
   } catch (error) {
     root.textContent = 'Game failed to start. ' + String(error)

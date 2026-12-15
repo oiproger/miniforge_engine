@@ -22,26 +22,39 @@ export class RuntimePluginHost {
   private behaviors = new Map<string, PluginBehaviorFactory>()
   private started = false
 
-  constructor(project: Project) {
+  constructor(project: Project, modules?: Record<string, { default?: (exports: Record<string, any>) => void }>) {
     const pluginAssets = project.assets.filter((a) => a.type === 'plugin')
     for (const asset of pluginAssets) {
       const manifest = parsePluginManifest(asset.data)
       if (!manifest.enabled) continue
       try {
         const exportsObj: Record<string, any> = {}
-        const runner = new Function('exports', manifest.code)
+        // Exported games and sandboxed previews load a precompiled ES module.
+        // Direct startGame callers may still supply a project without modules.
+        const runner = modules?.[asset.id]?.default ?? new Function('exports', manifest.code)
         runner(exportsObj)
         if (typeof exportsObj.registerRuntime === 'function') {
+          const starts: typeof this.startHooks = []
+          const updates: typeof this.updateHooks = []
+          const fixed: typeof this.fixedHooks = []
+          const destroys: typeof this.destroyHooks = []
+          const factories = new Map<string, PluginBehaviorFactory>()
           const ctx: RuntimePluginContext = {
             pluginId: manifest.id,
-            onGameStart: (fn) => this.startHooks.push(fn),
-            onUpdate: (fn) => this.updateHooks.push(fn),
-            onFixedUpdate: (fn) => this.fixedHooks.push(fn),
-            onDestroy: (fn) => this.destroyHooks.push(fn),
-            registerBehavior: (kind, factory) => this.behaviors.set(kind, factory),
+            onGameStart: (fn) => starts.push(fn),
+            onUpdate: (fn) => updates.push(fn),
+            onFixedUpdate: (fn) => fixed.push(fn),
+            onDestroy: (fn) => destroys.push(fn),
+            registerBehavior: (kind, factory) => factories.set(kind, factory),
             registerService: (name, svc, api) => api.services.register(name, svc),
           }
           exportsObj.registerRuntime(ctx)
+          // Publish registrations only after the entire plugin initialized.
+          this.startHooks.push(...starts)
+          this.updateHooks.push(...updates)
+          this.fixedHooks.push(...fixed)
+          this.destroyHooks.push(...destroys)
+          factories.forEach((factory, kind) => this.behaviors.set(kind, factory))
         }
       } catch (err) {
         console.error(`[Miniforge Plugin:${manifest.name}] Load error:`, err)

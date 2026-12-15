@@ -1,6 +1,6 @@
 //! Zero-dependency embedded LAN WebSocket Room Relay + WebRTC Signaling Server
 //! + UDP LAN Discovery Beacon for Miniforge Engine Desktop (Tauri v2).
-//! Uses ONLY Rust stdlib + tauri::command (no extra Cargo crates, +0 MB overhead).
+//! Uses the host application’s existing serde_json and Tauri dependencies.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -23,15 +23,11 @@ struct LanServerInfo {
 }
 
 impl LanServerInfo {
-    fn to_json(&self) -> String {
-        format!(
-            r#"{{"localIp":"{}","port":{},"url":"{}","room":"{}","gameName":"{}"}}"#,
-            escape_json(&self.local_ip),
-            self.port,
-            escape_json(&self.url),
-            escape_json(&self.room),
-            escape_json(&self.game_name)
-        )
+    fn to_json(&self, started: bool) -> String {
+        serde_json::json!({
+            "localIp": self.local_ip, "port": self.port, "url": self.url,
+            "room": self.room, "gameName": self.game_name, "started": started,
+        }).to_string()
     }
 }
 
@@ -44,10 +40,6 @@ static LAN_SERVER: OnceLock<Mutex<Option<ServerHandle>>> = OnceLock::new();
 
 fn server_slot() -> &'static Mutex<Option<ServerHandle>> {
     LAN_SERVER.get_or_init(|| Mutex::new(None))
-}
-
-fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn detect_local_ip() -> String {
@@ -322,7 +314,7 @@ pub fn lan_start_server(
     let mut slot = server_slot().lock().map_err(|_| "Lock error".to_string())?;
     if let Some(existing) = slot.as_ref() {
         if existing.running.load(Ordering::Relaxed) {
-            return Ok(existing.info.to_json());
+            return Ok(existing.info.to_json(false));
         }
     }
 
@@ -331,7 +323,9 @@ pub fn lan_start_server(
     let gname = game_name.unwrap_or_else(|| "Miniforge Game".to_string());
     let listener = TcpListener::bind(("0.0.0.0", bind_port))
         .map_err(|e| format!("Failed to bind LAN port {}: {}", bind_port, e))?;
-    let _ = listener.set_nonblocking(true);
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let bind_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    if !valid_id(&room_name, 80) { return Err("Invalid LAN room name".into()); }
 
     let local_ip = detect_local_ip();
     let info = LanServerInfo {
@@ -373,10 +367,12 @@ pub fn lan_start_server(
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
             let _ = sock.set_broadcast(true);
             while run_udp.load(Ordering::Relaxed) {
-                let count = clients_udp.lock().map(|m| m.len().max(1)).unwrap_or(1);
+                let count = clients_udp.lock().map(|m| {
+                    m.values().filter(|client| client.room == info_udp.room).count()
+                }).unwrap_or(0);
                 let payload = format!(
                     "MF_LAN|{}|{}|{}|{}|{}",
-                    info_udp.local_ip, info_udp.port, info_udp.room, info_udp.game_name, count
+                    info_udp.local_ip, info_udp.port, info_udp.room, info_udp.game_name.replace('|', " "), count
                 );
                 let _ = sock.send_to(payload.as_bytes(), ("255.255.255.255", DISCOVERY_PORT));
                 thread::sleep(Duration::from_millis(1200));
@@ -384,7 +380,7 @@ pub fn lan_start_server(
         }
     });
 
-    let json = info.to_json();
+    let json = info.to_json(true);
     *slot = Some(ServerHandle { running, info });
     Ok(json)
 }
@@ -421,16 +417,10 @@ pub fn lan_discover(timeout_ms: Option<u64>) -> Result<String, String> {
                 let port: u16 = parts[2].parse().unwrap_or(8765);
                 let players: usize = parts[5].parse().unwrap_or(1);
                 let key = format!("{}:{}", ip, port);
-                let entry = format!(
-                    r#"{{"hostIp":"{}","port":{},"url":"ws://{}:{}","room":"{}","gameName":"{}","players":{}}}"#,
-                    escape_json(&ip),
-                    port,
-                    escape_json(&ip),
-                    port,
-                    escape_json(parts[3]),
-                    escape_json(parts[4]),
-                    players
-                );
+                let entry = serde_json::json!({
+                    "hostIp": ip, "port": port, "url": format!("ws://{}:{}", ip, port),
+                    "room": parts[3], "gameName": parts[4], "players": players,
+                }).to_string();
                 found.insert(key, entry);
             }
         }

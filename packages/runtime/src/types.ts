@@ -73,6 +73,8 @@ export interface CameraAPI {
   fov: number
   /** Camera eye height above player pivot. */
   eyeHeight: number
+  /** Set the world position from a tuple or a vector. */
+  setPosition(target: Vec3 | Vector3): void
   /** Point the camera at a world position. */
   lookAt(target: Vec3 | Vector3): void
   /** Directly set first-person yaw and pitch in radians. */

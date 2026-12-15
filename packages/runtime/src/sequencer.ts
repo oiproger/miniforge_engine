@@ -21,7 +21,7 @@ function easeVal(t: number, ease?: string) {
 
 function sampleKeyframes(kfs: SequenceKeyframe[], t: number): any {
   if (!kfs.length) return undefined
-  const sorted = [...kfs].sort((a, b) => a.time - b.time)
+  const sorted = kfs
   if (t <= sorted[0].time) return sorted[0].value
   if (t >= sorted[sorted.length - 1].time) return sorted[sorted.length - 1].value
   for (let i = 0; i < sorted.length - 1; i++) {
@@ -59,6 +59,8 @@ export class SequencerPlayer {
     const asset = this.project.assets.find((a) => a.type === 'sequence' && (a.id === key || a.name === key))
     if (!asset) return false
     const data = parseSequence(asset.data)
+    if (opts?.speed !== undefined && (!Number.isFinite(opts.speed) || opts.speed < 0)) return false
+    for (const track of data.tracks) track.keyframes.sort((a, b) => a.time - b.time)
     this.active.set(assetId, {
       data,
       time: 0,
@@ -82,57 +84,71 @@ export class SequencerPlayer {
     if (!this.active.size) return
     const api = this.getApi()
     for (const [id, st] of [...this.active.entries()]) {
-      const prev = st.prevTime
-      const cur = st.time
-      for (const trk of st.data.tracks) {
-        if (trk.property === 'playAudio' || trk.property === 'playAnim' || trk.property === 'emitEvent') {
-          for (const kf of trk.keyframes) {
-            if (kf.time > prev && kf.time <= cur) {
-              if (trk.property === 'playAudio' && kf.value) api.audio.play(String(kf.value))
-              else if (trk.property === 'playAnim' && trk.entityId && kf.value) {
-                api.animation.play(trk.entityId, String(kf.value), true, 1, 0.15)
-              } else if (trk.property === 'emitEvent' && kf.value) {
-                api.events.emit(String(kf.value), { sequenceId: id, time: cur })
+      if (this.active.get(id) !== st) continue
+      const apply = (prev: number, cur: number) => {
+        for (const trk of st.data.tracks) {
+          if (this.active.get(id) !== st) return
+          if (trk.property === 'playAudio' || trk.property === 'playAnim' || trk.property === 'emitEvent') {
+            for (const kf of trk.keyframes) {
+              if (this.active.get(id) !== st) return
+              if (kf.time > prev && kf.time <= cur) {
+                if (trk.property === 'playAudio' && kf.value) api.audio.play(String(kf.value))
+                else if (trk.property === 'playAnim' && trk.entityId && kf.value) {
+                  api.animation.play(trk.entityId, String(kf.value), true, 1, 0.15)
+                } else if (trk.property === 'emitEvent' && kf.value) {
+                  api.events.emit(String(kf.value), { sequenceId: id, time: cur })
+                }
               }
             }
+            continue
           }
-          continue
-        }
-        const val = sampleKeyframes(trk.keyframes, cur)
-        if (val === undefined) continue
-        if (trk.targetKind === 'camera') {
-          if (trk.property === 'position' && Array.isArray(val)) {
-            api.camera.position.set(val[0], val[1], val[2])
-          } else if (trk.property === 'lookAt' && Array.isArray(val)) {
-            api.camera.lookAt(val as Vec3)
-          } else if (trk.property === 'fov') {
-            api.camera.fov = Number(val) || 50
-          }
-        } else if (trk.targetKind === 'entity' && trk.entityId) {
-          const node = api.find(trk.entityId)
-          if (trk.property === 'position' && node && Array.isArray(val)) {
-            node.position.set(val[0], val[1], val[2])
-          } else if (trk.property === 'rotation' && node && Array.isArray(val)) {
-            node.rotation.set(val[0], val[1], val[2])
-          } else if (trk.property === 'scale' && node && Array.isArray(val)) {
-            node.scale.set(val[0], val[1], val[2])
-          } else if (trk.property === 'active') {
-            api.setActive(trk.entityId, Boolean(val))
-          } else if (trk.property === 'lightIntensity') {
-            api.lights.setIntensity(trk.entityId, Number(val) || 0)
+          const val = sampleKeyframes(trk.keyframes, cur)
+          if (val === undefined) continue
+          if (trk.targetKind === 'camera') {
+            if (trk.property === 'position' && Array.isArray(val)) {
+              api.camera.position.set(val[0], val[1], val[2])
+            } else if (trk.property === 'lookAt' && Array.isArray(val)) {
+              api.camera.lookAt(val as Vec3)
+            } else if (trk.property === 'fov') {
+              api.camera.fov = Number(val) || 50
+            }
+          } else if (trk.targetKind === 'entity' && trk.entityId) {
+            const node = api.find(trk.entityId)
+            if (trk.property === 'position' && node && Array.isArray(val)) {
+              node.position.set(val[0], val[1], val[2])
+            } else if (trk.property === 'rotation' && node && Array.isArray(val)) {
+              node.rotation.set(val[0], val[1], val[2])
+            } else if (trk.property === 'scale' && node && Array.isArray(val)) {
+              node.scale.set(val[0], val[1], val[2])
+            } else if (trk.property === 'active') {
+              api.setActive(trk.entityId, Boolean(val))
+            } else if (trk.property === 'lightIntensity') {
+              api.lights.setIntensity(trk.entityId, Number(val) || 0)
+            }
           }
         }
       }
-      st.prevTime = cur
-      st.time += dt * st.speed
-      if (st.time > st.data.duration) {
-        if (st.loop) {
-          st.time = st.time % st.data.duration
-          st.prevTime = -0.001
-        } else {
+      const duration = st.data.duration
+      let remaining = Math.max(0, dt * st.speed)
+      if (!Number.isFinite(remaining)) continue
+      // Apply the end pose and all crossed event keys before wrapping or finishing.
+      // Bound catch-up for pathological playback speeds.
+      for (let wraps = 0; wraps < 64; wraps++) {
+        const cur = Math.min(duration, st.time + remaining)
+        apply(st.prevTime, cur)
+        if (this.active.get(id) !== st) break
+        remaining -= cur - st.time
+        st.prevTime = st.time = cur
+        if (cur < duration) break
+        if (!st.loop) {
           this.active.delete(id)
           api.events.emit('sequence.finished', { assetId: id })
+          break
         }
+        st.time = 0
+        st.prevTime = -0.001
+        if (remaining <= 0) break
+        if (wraps === 62) remaining %= duration
       }
     }
   }

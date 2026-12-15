@@ -2,7 +2,7 @@ import { openNativeSteamPreview } from './steamPreview'
 export { canLaunchSteamPreview } from './steamPreview'
 import { nativizeProjectEventGraphs } from './nativizeEventGraph'
 import { strToU8, strFromU8, zipSync, unzipSync } from 'fflate'
-import { needsPhysics, validateProject, serializeProject, parseProject, type Project, type Entity } from '../../project-schema/src'
+import { parsePluginManifest, needsPhysics, validateProject, serializeProject, parseProject, type Project, type Entity } from '../../project-schema/src'
 import type { Profile } from '../../platform-sdk/src'
 import { projectIssues } from '../../project-schema/src/references'
 export type { Profile }
@@ -11,7 +11,7 @@ type RuntimeLoader = (file: string) => Promise<string>
 const css =
   '*{box-sizing:border-box}html,body,#game{margin:0;width:100%;height:100%;overflow:hidden}#game{position:relative;background:#172329;color:#fff;font:16px system-ui;touch-action:none}canvas{display:block}button{font:inherit}'
 const head =
-  '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+  '<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
 const title = (name: string) =>
   name.replace(/[<>&"]/g, (char) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[char]!)
 const jsonText = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c')
@@ -119,13 +119,15 @@ async function prepare(project: Project, preview: boolean, read: RuntimeLoader) 
     const data = asset.data
     const binary = binaryData(data)
     let bytes = binary?.byteLength ?? strToU8(data).length
-    if (asset.type === 'script') {
-      const js = await compileScript(asset.name, data)
+    const plugin = asset.type === 'plugin' ? parsePluginManifest(data) : undefined
+    if (asset.type === 'script' || plugin?.enabled) {
+      const source = plugin ? 'export default function register(exports) {\n' + plugin.code + '\n}' : data
+      const js = await compileScript(asset.name, source)
       const path = './scripts/' + i + '.js'
       modules[asset.id] = preview ? 'data:text/javascript;charset=utf-8,' + encodeURIComponent(js) : path
       if (!preview) files[path.slice(2)] = strToU8(js)
       bytes = strToU8(js).length
-      asset.data = ''
+      asset.data = plugin ? JSON.stringify({ ...plugin, code: '' }) : ''
     } else if (!preview && binary) {
       let path = resources.get(data)
       if (!path) {
@@ -198,7 +200,9 @@ export async function previewGame(project: Project, frame: HTMLIFrameElement, op
   const key = 'miniforge.preview.' + project.id
   let progress: [string, unknown][] = []
   try {
-    progress = JSON.parse(localStorage.getItem(key) || '[]')
+    const stored: unknown = JSON.parse(localStorage.getItem(key) || '[]')
+    if (Array.isArray(stored)) progress = stored.filter(entry =>
+      Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string')
   } catch {
     /* storage unavailable */
   }

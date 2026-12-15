@@ -74,6 +74,7 @@ test('a live prefab subtree owns scripts, event subscriptions, visibility and co
   factory.components = [{ type: 'script', asset: 'factory' }]
   scene.entities = [factory]
   let game!: GameAPI,
+    rpc = 0,
     listener = 0
   const called: string[] = []
   const platform = {
@@ -111,6 +112,7 @@ test('a live prefab subtree owns scripts, event subscriptions, visibility and co
           onCreate() {
             called.push('create')
             api.events.on('pulse', () => listener++)
+            api.net.onRpc('local', () => rpc++)
           },
           onStart() {
             called.push('start')
@@ -130,17 +132,22 @@ test('a live prefab subtree owns scripts, event subscriptions, visibility and co
     expect(called).toEqual(['create', 'start'])
     expect(body.add.mock.calls.map((c) => c[0].id)).toEqual([id, kid])
     game.events.emit('pulse')
+    game.net.rpc('local')
     game.setActive(id, false)
     game.events.emit('pulse')
+    game.net.rpc('local')
     expect(listener).toBe(1)
     expect(body.setActive).toHaveBeenCalledWith(kid, false)
     game.setActive(id, true)
     game.events.emit('pulse')
+    game.net.rpc('local')
     expect(listener).toBe(2)
     game.destroy(id)
     game.destroy(id)
     game.events.emit('pulse')
+    game.net.rpc('local')
     expect(listener).toBe(2)
+    expect(rpc).toBe(2)
     expect(called).toEqual(['create', 'start', 'destroy'])
     expect(game.find(id)).toBeUndefined()
     expect(game.find(kid)).toBeUndefined()

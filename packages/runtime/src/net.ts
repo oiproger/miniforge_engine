@@ -27,6 +27,7 @@ export interface NetEntitySnapshot {
 }
 
 export interface LanServerInfo {
+  started?: boolean
   localIp: string
   port: number
   url: string
@@ -137,6 +138,21 @@ export class NetManager {
   private manualDisconnect = false
   private generation = 0
   private reconnectTimer: number | null = null
+  private delayed = new Set<number>()
+
+  private defer(fn: () => void, ms: number) {
+    const timer = window.setTimeout(() => {
+      this.delayed.delete(timer)
+      fn()
+    }, ms)
+    this.delayed.add(timer)
+  }
+
+  private cancelDelayed() {
+    for (const timer of this.delayed) window.clearTimeout(timer)
+    this.delayed.clear()
+  }
+
   lastError = ''
 
   private txPackets = 0
@@ -220,8 +236,9 @@ export class NetManager {
     const gameName = (opts.gameName || "Miniforge Game").trim()
     const res = await invokeLanTauri<LanServerInfo>("lan_start_server", { port, room, gameName })
     if (res && res.url) {
-      await this.connect({ mode: opts.mode || "client-server-ws", room, url: res.url })
-      return res
+      if (await this.connect({ mode: opts.mode || "client-server-ws", room, url: res.url })) return res
+      if (res.started) await invokeLanTauri("lan_stop_server")
+      return null
     }
     // A local BroadcastChannel is not a LAN server. Report failure instead of a fake IP.
     this.lastError = "Desktop LAN server is unavailable (requires native Tauri player)"
@@ -390,7 +407,7 @@ export class NetManager {
     this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName } })
     // Re-announce join once after 350ms so a slightly slower second iframe/tab always sees us
     if (typeof window !== 'undefined') {
-      window.setTimeout(() => {
+      this.defer(() => {
         if (this.connected && !this.ws) {
           this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName } })
         }
@@ -433,6 +450,7 @@ export class NetManager {
         catch (err) { this.lastError = `Failed to send room join: ${String(err)}`; ws.close(); done(false) }
       }
       ws.onmessage = ev => {
+        if (this.ws !== ws || this.generation !== generation) return
         try {
           const pkt = JSON.parse(String(ev.data)) as NetPacket
           if (!accepted) {
@@ -452,6 +470,7 @@ export class NetManager {
         } catch { this.droppedPackets++ }
       }
       ws.onerror = () => {
+        if (this.ws !== ws) { window.clearTimeout(timeout); done(false); return }
         if (!accepted) {
           this.lastError = `WebSocket connection or room join failed: ${url}`
           window.clearTimeout(timeout)
@@ -465,6 +484,7 @@ export class NetManager {
         window.clearTimeout(timeout)
         if (this.ws !== ws) { done(false); return }
         this.ws = null
+        this.cancelDelayed()
         this.connected = false
         if (this.pingTimer !== null) { window.clearInterval(this.pingTimer); this.pingTimer = null }
         for (const entry of this.rtcPeers.values()) { try { entry.dc?.close(); entry.pc.close() } catch {} }
@@ -540,9 +560,9 @@ export class NetManager {
         }
       }
     }
-    if (this.simulatedLatencyMs > 0) {
+    if (pkt.type !== 'leave' && this.simulatedLatencyMs > 0) {
       const jitter = (Math.random() - 0.5) * this.simulatedLatencyMs * 0.2
-      window.setTimeout(dispatch, Math.max(1, this.simulatedLatencyMs * 0.5 + jitter))
+      this.defer(dispatch, Math.max(1, this.simulatedLatencyMs * 0.5 + jitter))
     } else dispatch()
   }
 
@@ -570,7 +590,8 @@ export class NetManager {
           })
           // Deterministic host election: lexicographically smallest peerId is host
           this.recomputeHost()
-          this.sendRaw({
+          // The WebSocket relay supplies a roster. Only local channels need welcome packets.
+          if (!this.ws) this.sendRaw({
             type: 'welcome',
             from: this.peerId,
             to: pkt.from,
@@ -579,7 +600,7 @@ export class NetManager {
             payload: { name: this.peerName, isHost: this.isHost },
           })
           if (this.mode === 'p2p-webrtc' && this.peerId < pkt.from) {
-            void this.initiateWebRTC(pkt.from)
+            void this.initiateWebRTC(pkt.from).catch(error => this.rtcError(pkt.from, error))
           }
           if (isNew) for (const fn of this.joinHandlers) fn(pkt.from)
           break
@@ -611,13 +632,14 @@ export class NetManager {
           if (pkt.from !== 'server' || !this.ws) break
           const ids: string[] = Array.isArray(pkt.payload?.peers) ? pkt.payload.peers.filter((id: unknown) => typeof id === 'string') : []
           const members: { id: string; name: string }[] = Array.isArray(pkt.payload?.members) ? pkt.payload.members : []
+          const joined: string[] = []
           for (const id of ids) {
             if (id === this.peerId) continue
             const name = members.find(m => m?.id === id)?.name || id
             const isNew = !this.peers.has(id)
             this.peers.set(id, { id, name, isHost: false, rttMs: 0, joinedAt: this.peers.get(id)?.joinedAt || Date.now() })
-            if (isNew) for (const fn of this.joinHandlers) fn(id)
-            if (isNew && this.mode === 'p2p-webrtc' && this.peerId < id) void this.initiateWebRTC(id)
+            if (isNew) joined.push(id)
+            if (isNew && this.mode === 'p2p-webrtc' && this.peerId < id) void this.initiateWebRTC(id).catch(error => this.rtcError(id, error))
           }
           for (const existing of [...this.peers.keys()]) {
             if (existing !== this.peerId && !ids.includes(existing)) {
@@ -628,10 +650,11 @@ export class NetManager {
             }
           }
           this.recomputeHost()
+          for (const id of joined) for (const fn of this.joinHandlers) fn(id)
           break
         }
         case 'signal': {
-          void this.handleWebRTCSignal(pkt.from, pkt.payload)
+          if (this.mode === 'p2p-webrtc') void this.handleWebRTCSignal(pkt.from, pkt.payload).catch(error => this.rtcError(pkt.from, error))
           break
         }
         case 'ping': {
@@ -678,8 +701,8 @@ export class NetManager {
         }
       }
     }
-    if (this.simulatedLatencyMs > 0) {
-      window.setTimeout(handle, Math.max(1, this.simulatedLatencyMs * 0.5))
+    if (pkt.type !== 'peer-list' && this.simulatedLatencyMs > 0) {
+      this.defer(handle, Math.max(1, this.simulatedLatencyMs * 0.5))
     } else {
       handle()
     }
@@ -693,24 +716,31 @@ export class NetManager {
     for (const p of this.peers.values()) p.isHost = p.id === hostId
   }
 
+  private rtcError(id: string, error: unknown) {
+    if (!this.connected || !this.rtcPeers.has(id)) return
+    this.lastError = 'WebRTC negotiation failed, using relay: ' + String(error)
+  }
+
   private async initiateWebRTC(remotePeerId: string) {
     if (typeof RTCPeerConnection === 'undefined' || this.rtcPeers.has(remotePeerId)) return
     const pc = new RTCPeerConnection({ iceServers: isLanAddress(this.activeUrl) ? [] : [{ urls: 'stun:stun.l.google.com:19302' }] })
     const dc = pc.createDataChannel('miniforge-net', { ordered: true })
     this.rtcPeers.set(remotePeerId, { pc, dc })
     dc.onmessage = (ev) => {
+      if (this.rtcPeers.get(remotePeerId)?.pc !== pc) return
       try {
         const pkt = JSON.parse(String(ev.data)) as NetPacket
         if (pkt && pkt.from !== this.peerId) this.deliverIncoming({ ...pkt, from: remotePeerId })
       } catch {}
     }
     pc.onicecandidate = (ev) => {
-      if (ev.candidate) {
+      if (ev.candidate && this.rtcPeers.get(remotePeerId)?.pc === pc) {
         this.sendRaw({ type: 'signal', from: this.peerId, to: remotePeerId, room: this.room, ts: Date.now(), payload: { candidate: ev.candidate } })
       }
     }
     const offer = await pc.createOffer()
     await pc.setLocalDescription(offer)
+    if (this.rtcPeers.get(remotePeerId)?.pc !== pc) return
     this.sendRaw({ type: 'signal', from: this.peerId, to: remotePeerId, room: this.room, ts: Date.now(), payload: { sdp: offer } })
   }
 
@@ -724,6 +754,7 @@ export class NetManager {
       pc.ondatachannel = (ev) => {
         entry!.dc = ev.channel
         ev.channel.onmessage = (m) => {
+          if (this.rtcPeers.get(remotePeerId) !== entry) return
           try {
             const pkt = JSON.parse(String(m.data)) as NetPacket
             if (pkt && pkt.from !== this.peerId) this.deliverIncoming({ ...pkt, from: remotePeerId })
@@ -731,25 +762,26 @@ export class NetManager {
         }
       }
       pc.onicecandidate = (ev) => {
-        if (ev.candidate) {
+        if (ev.candidate && this.rtcPeers.get(remotePeerId)?.pc === pc) {
           this.sendRaw({ type: 'signal', from: this.peerId, to: remotePeerId, room: this.room, ts: Date.now(), payload: { candidate: ev.candidate } })
         }
       }
     }
     if (signal.sdp) {
-      await entry.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp))
+      await entry.pc.setRemoteDescription(signal.sdp)
       for (const candidate of entry.pendingIce || []) {
-        try { await entry.pc.addIceCandidate(new RTCIceCandidate(candidate)) } catch {}
+        try { await entry.pc.addIceCandidate(candidate) } catch {}
       }
       entry.pendingIce = []
       if (signal.sdp.type === 'offer') {
         const answer = await entry.pc.createAnswer()
         await entry.pc.setLocalDescription(answer)
+        if (this.rtcPeers.get(remotePeerId) !== entry) return
         this.sendRaw({ type: 'signal', from: this.peerId, to: remotePeerId, room: this.room, ts: Date.now(), payload: { sdp: answer } })
       }
     } else if (signal.candidate) {
       if (!entry.pc.remoteDescription) (entry.pendingIce ||= []).push(signal.candidate)
-      else try { await entry.pc.addIceCandidate(new RTCIceCandidate(signal.candidate)) } catch {}
+      else try { await entry.pc.addIceCandidate(signal.candidate) } catch {}
     }
   }
 
@@ -798,6 +830,7 @@ export class NetManager {
 
   disconnect() {
     ++this.generation
+    this.cancelDelayed()
     if (this.reconnectTimer !== null) { window.clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
     if (this.connected) {
       try { this.sendRaw({ type: 'leave', from: this.peerId, room: this.room, ts: Date.now() }) } catch {}
