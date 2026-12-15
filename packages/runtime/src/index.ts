@@ -15,7 +15,7 @@ import { TweenManager } from './tween'
 import { SaveManager } from './saveSystem'
 import { TouchController } from './touch'
 import { Input } from './input'
-import { NetManager, type NetEntitySnapshot } from './net'
+import { NetManager, type LobbyRoomInfo, type LobbyState, type MultiplayerMode, type NetEntitySnapshot } from './net'
 import { readSyncPath, writeSyncPath, safeSyncValue, syncPaths } from './networkSyncFields'
 import { SteamManager, type SteamLobbyInvite } from './steam'
 import { Events, Lifecycle, type ScriptLifecycle } from './lifecycle'
@@ -557,6 +557,17 @@ export async function startGame(
       net.rpc('net:spawn', spawn, 'others')
       return id
     },
+    // v3.2 Lobby QoL: in-game Lobby / Server Browser (Create / Join / Ready / Start)
+    showLobby: () => {
+      overlay.lobby?.open(lobbyCfg)
+    },
+    lobbyState: (): LobbyState | null => net.getLobbyState(),
+    setLobbyReady: (ready: boolean) => net.setLobbyReady(ready),
+    startLobbyGame: () => net.startLobbyGame(),
+    listRooms: (url?: string, timeoutMs?: number): Promise<LobbyRoomInfo[]> =>
+      net.listRooms(url || lobbyCfg.url, timeoutMs),
+    onLobbyState: (handler: (state: LobbyState) => void) => net.onLobbyState(handler),
+    onLobbyStart: (handler: () => void) => net.onLobbyStart(handler),
   }
 
   // Pre-assign deterministic role peerId before scripts start; connect after scene load
@@ -631,6 +642,33 @@ export async function startGame(
   )
   if (getComputedStyle(container).position === 'static') container.style.position = 'relative'
   container.append(overlay.host)
+  // v3.2 Lobby QoL: built-in server browser / Create-Join-Ready-Start widget.
+  const lobbyCfg = {
+    mode: (mpCfg.mode || 'client-server-ws') as MultiplayerMode,
+    url: String(mpCfg.serverUrl || '').trim() === 'local' ? '' : String(mpCfg.serverUrl || '').trim(),
+    room: String(mpCfg.roomCode || 'lobby-1'),
+    maxPlayers: Number(mpCfg.maxPlayers) || 4,
+    isPublic: mpCfg.lobbyPublic !== false,
+    game: project.name || 'Miniforge Game',
+    roomName: project.name || 'Miniforge Game',
+  }
+  overlay.attachLobby(net, {
+    listSteamRooms: async (): Promise<LobbyRoomInfo[]> => {
+      const lobbies = await steam.listLobbies()
+      return lobbies
+        .filter((l) => l.data?.public !== '0')
+        .map((l) => ({
+          room: l.id,
+          name: l.name || l.id,
+          game: String(l.data?.game || ''),
+          players: l.members.length,
+          maxPlayers: l.maxMembers,
+          hasPassword: Boolean(l.data?.pwProtected),
+        }))
+    },
+  })
+  net.onLobbyState((state) => emit('lobby.state', state))
+  net.onLobbyStart(() => emit('lobby.start', { room: net.room }))
   const touchCtrl = new TouchController(
     container,
     world.renderer.domElement,
@@ -1485,6 +1523,8 @@ export async function startGame(
         onPeerLeave: fn => track(netAPI.onPeerLeave(scoped(fn))),
         onChat: fn => track(netAPI.onChat(scoped(fn))),
         onEntityVarChange: (id, key, fn) => track(netAPI.onEntityVarChange(id, key, scoped(fn))),
+        onLobbyState: fn => track(netAPI.onLobbyState(scoped(fn))),
+        onLobbyStart: fn => track(netAPI.onLobbyStart(scoped(fn))),
       },
       steam: {
         ...steamAPI,
@@ -1920,6 +1960,9 @@ export async function startGame(
         startingScene = false
       }
       updateUI()
+      // v3.2 Lobby QoL: auto-show the built-in lobby on the menu screen.
+      if (mpCfg.lobbyUI && mpCfg.mode && mpCfg.mode !== 'singleplayer' && phase === 'menu' && !overlay.lobby?.isOpen)
+        overlay.lobby?.open(lobbyCfg)
       last = performance.now()
     } finally {
       if (generation === revision) busy = false
