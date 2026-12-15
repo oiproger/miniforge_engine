@@ -1,3 +1,4 @@
+import { collectUniforms, normalizeUniformValue, uniformDefault, type UniformType } from '../../../packages/graphics/src/uniforms'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Sparkles, CheckCircle2, AlertTriangle, Play, Pause } from 'lucide-react'
 import type { Asset } from '../../../packages/project-schema/src'
@@ -29,9 +30,9 @@ uniform float u_scale;
 uniform vec3 u_color;
 
 void mainImage(out vec4 color, vec2 uv) {
-  float spd = u_speed > 0.001 ? u_speed : 1.0;
-  float scl = max(2.0, (u_scale > 0.001 ? u_scale : 1.0) * 8.0);
-  vec3 base = length(u_color) > 0.01 ? u_color : vec3(0.22, 0.74, 0.97);
+  float spd = u_speed;
+  float scl = max(2.0, (u_scale) * 8.0);
+  vec3 base = u_color;
   float t = iTime * spd;
   float w1 = sin(uv.x * scl + t * 2.2) * cos(uv.y * scl * 0.8 - t * 1.7);
   float w2 = sin((uv.x + uv.y) * scl * 1.3 - t * 2.8);
@@ -54,8 +55,8 @@ void mainImage(out vec4 color, vec2 uv) {
 uniform vec3 u_color;
 
 void mainImage(out vec4 color, vec2 uv) {
-  float inten = u_intensity > 0.001 ? u_intensity : 1.1;
-  vec3 base = length(u_color) > 0.01 ? u_color : vec3(0.96, 0.58, 0.28);
+  float inten = u_intensity;
+  vec3 base = u_color;
   vec3 n = normalize(worldNormal);
   vec3 v = normalize(cameraPos - worldPos);
   vec3 l = normalize(sunDirection);
@@ -78,9 +79,9 @@ uniform float u_intensity;
 uniform vec3 u_color;
 
 void mainImage(out vec4 color, vec2 uv) {
-  float spd = u_speed > 0.001 ? u_speed : 1.0;
-  float inten = u_intensity > 0.001 ? u_intensity : 1.1;
-  vec3 base = length(u_color) > 0.01 ? u_color : vec3(0.18, 0.88, 1.0);
+  float spd = u_speed;
+  float inten = u_intensity;
+  vec3 base = u_color;
   vec3 n = normalize(worldNormal);
   vec3 v = normalize(cameraPos - worldPos);
   float rim = pow(1.0 - abs(dot(n, v)), 2.2);
@@ -104,9 +105,9 @@ uniform float u_scale;
 uniform vec3 u_color;
 
 void mainImage(out vec4 color, vec2 uv) {
-  float spd = u_speed > 0.001 ? u_speed : 1.0;
-  float scl = max(3.0, (u_scale > 0.001 ? u_scale : 1.0) * 10.0);
-  vec3 base = length(u_color) > 0.01 ? u_color : vec3(0.28, 0.68, 0.32);
+  float spd = u_speed;
+  float scl = max(3.0, (u_scale) * 10.0);
+  vec3 base = u_color;
   float sway = sin(uv.y * 6.0 + iTime * 2.4 * spd) * 0.04;
   vec2 p = (uv + vec2(sway, 0.0)) * scl;
   float leaf = sin(p.x) * sin(p.y) + 0.5 * cos(p.x * 1.7 - p.y * 1.3);
@@ -127,8 +128,8 @@ void mainImage(out vec4 color, vec2 uv) {
 uniform vec3 u_color;
 
 void mainImage(out vec4 color, vec2 uv) {
-  float scl = u_scale > 0.001 ? u_scale : 1.0;
-  vec3 base = length(u_color) > 0.01 ? u_color : vec3(0.45, 0.62, 0.92);
+  float scl = u_scale;
+  vec3 base = u_color;
   float px = max(2.0, floor(scl * 4.0));
   vec2 cell = floor(gl_FragCoord.xy / px);
   vec2 qUv = floor(uv * (64.0 / max(1.0, scl))) / (64.0 / max(1.0, scl));
@@ -141,41 +142,6 @@ void mainImage(out vec4 color, vec2 uv) {
 }`,
   },
 ]
-
-interface ParsedUniform {
-  name: string
-  type: 'float' | 'vec3'
-}
-
-const BUILTIN_UNIFORMS = new Set([
-  'iTime',
-  'iResolution',
-  'cameraPos',
-  'cameraDir',
-  'u_time',
-  'u_resolution',
-])
-
-function parseCustomUniforms(src: string): ParsedUniform[] {
-  const found: ParsedUniform[] = []
-  const seen = new Set<string>(BUILTIN_UNIFORMS)
-  const re = /uniform\s+(float|vec3)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g
-  let m: RegExpExecArray | null
-  while ((m = re.exec(src))) {
-    const [, type, name] = m
-    if (!seen.has(name)) {
-      seen.add(name)
-      found.push({ name, type: type as 'float' | 'vec3' })
-    }
-  }
-  return found
-}
-
-function hexToRgbVec(hex: string): [number, number, number] {
-  const c = hex.replace('#', '')
-  if (c.length < 6) return [0.35, 0.78, 0.95]
-  return [parseInt(c.slice(0, 2), 16) / 255, parseInt(c.slice(2, 4), 16) / 255, parseInt(c.slice(4, 6), 16) / 255]
-}
 
 function buildPreviewVertex(userVert: string): string {
   const body = userVert.trim()
@@ -203,7 +169,7 @@ void main() {
   vec3 pos = vec3(p, 0.0);
   vec3 nrm = vec3(0.0, 1.0, 0.0);
   mainVertex(pos, nrm);
-  gl_Position = vec4(p, 0.0, 1.0);
+  gl_Position = vec4(pos, 1.0);
 }
 ${body}
 `
@@ -293,32 +259,26 @@ export function ShaderStudio({
   const [stage, setStage] = useState<'fragment' | 'vertex'>('fragment')
   const [playing, setPlaying] = useState(true)
   const [compileErr, setCompileErr] = useState<string | null>(null)
-  const [uniformValues, setUniformValues] = useState<Record<string, any>>(() => ({
-    u_speed: 1.0,
-    u_scale: 1.0,
-    u_intensity: 1.1,
-    u_color: '#38bdf8',
-    ...(a.properties?.uniforms && typeof a.properties.uniforms === 'object' ? a.properties.uniforms : {}),
-  }))
-
+  const uniformValues = (a.properties?.uniforms || {}) as Record<string, any>
   const fragSource = a.data || BUILTIN_TEMPLATES.Unlit.fragment
   const vertSource = String(a.properties?.vertex || '')
-  const uniforms = useMemo(() => parseCustomUniforms(fragSource), [fragSource])
+  const uniforms = useMemo(() => {
+    const types = new Map<string, UniformType>()
+    collectUniforms(fragSource, types)
+    collectUniforms(vertSource, types)
+    return Array.from(types, ([name, type]) => ({ name, type }))
+  }, [fragSource, vertSource])
   const uniformRef = useRef(uniformValues)
   uniformRef.current = uniformValues
   const playingRef = useRef(playing)
   playingRef.current = playing
 
-  const setUniformVal = (name: string, val: number | string) => {
-    setUniformValues((prev) => {
-      const next = { ...prev, [name]: val }
-      changeA((asset) => {
-        asset.properties = {
-          ...(asset.properties || {}),
-          uniforms: { ...((asset.properties?.uniforms as Record<string, any>) || {}), [name]: val },
-        }
-      })
-      return next
+  const setUniformVal = (name: string, val: number | string | boolean | number[]) => {
+    changeA((asset) => {
+      asset.properties = {
+        ...(asset.properties || {}),
+        uniforms: { ...((asset.properties?.uniforms as Record<string, any>) || {}), [name]: val },
+      }
     })
   }
 
@@ -382,6 +342,15 @@ export function ShaderStudio({
 
     const previewTex = createPreviewTexture(gl)
     setCompileErr(null)
+    const ch0 = gl.getUniformLocation(prog, 'iChannel0')
+    const uTime = gl.getUniformLocation(prog, 'iTime')
+    const uRes = gl.getUniformLocation(prog, 'iResolution')
+    const uCam = gl.getUniformLocation(prog, 'cameraPos')
+    const uSunDir = gl.getUniformLocation(prog, 'sunDirection')
+    const uSunCol = gl.getUniformLocation(prog, 'sunColor')
+    const uAmb = gl.getUniformLocation(prog, 'ambientColor')
+    const uAmbG = gl.getUniformLocation(prog, 'ambientGroundColor')
+    const bindings = uniforms.map(u => ({ ...u, loc: gl.getUniformLocation(prog, u.name) }))
     let raf = 0
     let t = 0
     let last = performance.now()
@@ -403,37 +372,30 @@ export function ShaderStudio({
       if (previewTex) {
         gl.activeTexture(gl.TEXTURE0)
         gl.bindTexture(gl.TEXTURE_2D, previewTex)
-        const ch0 = gl.getUniformLocation(prog, 'iChannel0')
         if (ch0) gl.uniform1i(ch0, 0)
       }
 
-      const uTime = gl.getUniformLocation(prog, 'iTime')
       if (uTime) gl.uniform1f(uTime, t)
-      const uRes = gl.getUniformLocation(prog, 'iResolution')
       if (uRes) gl.uniform3f(uRes, canvas.width, canvas.height, 1.0)
-      const uCam = gl.getUniformLocation(prog, 'cameraPos')
       if (uCam) gl.uniform3f(uCam, 0.0, 0.25, 2.8)
-      const uSunDir = gl.getUniformLocation(prog, 'sunDirection')
       if (uSunDir) gl.uniform3f(uSunDir, 0.6, 0.8, 0.7)
-      const uSunCol = gl.getUniformLocation(prog, 'sunColor')
       if (uSunCol) gl.uniform3f(uSunCol, 1.0, 0.97, 0.92)
-      const uAmb = gl.getUniformLocation(prog, 'ambientColor')
       if (uAmb) gl.uniform3f(uAmb, 0.24, 0.28, 0.36)
-      const uAmbG = gl.getUniformLocation(prog, 'ambientGroundColor')
       if (uAmbG) gl.uniform3f(uAmbG, 0.14, 0.15, 0.18)
 
-      for (const u of uniforms) {
-        const loc = gl.getUniformLocation(prog, u.name)
+      for (const { name, type, loc } of bindings) {
         if (!loc) continue
-        const val = uniformRef.current[u.name]
-        if (u.type === 'float') {
-          gl.uniform1f(loc, Number(val ?? 1.0))
-        } else {
-          const rgb = hexToRgbVec(typeof val === 'string' ? val : '#38bdf8')
-          gl.uniform3f(loc, rgb[0], rgb[1], rgb[2])
+        const value = normalizeUniformValue(type, uniformRef.current[name] ?? uniformDefault(type))
+        switch (type) {
+          case 'float': gl.uniform1f(loc, value); break
+          case 'bool': gl.uniform1i(loc, Number(value)); break
+          case 'vec2': gl.uniform2fv(loc, value); break
+          case 'vec3': gl.uniform3fv(loc, value); break
+          case 'vec4': gl.uniform4fv(loc, value); break
         }
       }
 
+      gl.clear(gl.COLOR_BUFFER_BIT)
       gl.drawArrays(gl.TRIANGLES, 0, 3)
     }
     raf = requestAnimationFrame(render)
@@ -470,7 +432,7 @@ export function ShaderStudio({
               setStage('fragment')
               changeA((asset) => {
                 asset.data = tpl.fragment
-                asset.properties = { ...(asset.properties || {}), vertex: tpl.vertex }
+                asset.properties = { ...(asset.properties || {}), vertex: tpl.vertex, uniforms: {} }
               })
               e.target.value = ''
             }}
@@ -495,13 +457,12 @@ export function ShaderStudio({
               title={pr.description}
               onClick={() => {
                 setStage('fragment')
-                if (pr.defaults) setUniformValues((prev) => ({ ...prev, ...pr.defaults }))
                 changeA((asset) => {
                   asset.data = pr.fragment
                   asset.properties = {
                     ...(asset.properties || {}),
                     vertex: pr.vertex,
-                    ...(pr.defaults ? { uniforms: { ...pr.defaults } } : {}),
+                    uniforms: { ...pr.defaults },
                   }
                 })
               }}
@@ -547,11 +508,13 @@ export function ShaderStudio({
             </strong>
             {uniforms.length === 0 ? (
               <span style={{ fontSize: 11, color: '#8b9bb0' }}>
-                Declare `uniform float u_name;` or `uniform vec3 u_color;` to generate sliders and control them at runtime via `api.materials.setShaderUniform(...)`.
+                Declare float, bool, vec2, vec3 or vec4 uniforms to generate controls and control them at runtime via `api.materials.setShaderUniform(...)`.
               </span>
             ) : (
-              uniforms.map((u) => (
-                <label key={u.name} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: '#cbd5e1' }}>
+              uniforms.map((u) => {
+                const raw = uniformValues[u.name] ?? uniformDefault(u.type)
+                const value = normalizeUniformValue(u.type, raw)
+                return <div key={u.name} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: '#cbd5e1' }}>
                   <span style={{ fontFamily: 'ui-monospace, monospace' }}>{u.name}</span>
                   {u.type === 'float' ? (
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -564,19 +527,29 @@ export function ShaderStudio({
                         onChange={(e) => setUniformVal(u.name, Number(e.target.value))}
                         style={{ width: 110 }}
                       />
-                      <span style={{ width: 32, textAlign: 'right', fontFamily: 'ui-monospace, monospace', fontSize: 11 }}>
-                        {Number(uniformValues[u.name] ?? 1.0).toFixed(2)}
-                      </span>
+                      <input type="number" aria-label={u.name} step="any" value={value}
+                        style={{ width: 62 }} onChange={e => setUniformVal(u.name, Number(e.target.value))} />
                     </span>
+                  ) : u.type === 'bool' ? (
+                    <input type="checkbox" aria-label={u.name} checked={value} onChange={e => setUniformVal(u.name, e.target.checked)} />
+                  ) : u.type === 'vec3' && typeof raw === 'string' ? (
+                    <input type="color" aria-label={u.name}
+                      value={'#' + value.map((v: number) => Math.round(v * 255).toString(16).padStart(2, '0')).join('')}
+                      onChange={e => setUniformVal(u.name, e.target.value)} />
                   ) : (
-                    <input
-                      type="color"
-                      value={typeof uniformValues[u.name] === 'string' ? uniformValues[u.name] : '#38bdf8'}
-                      onChange={(e) => setUniformVal(u.name, e.target.value)}
-                    />
+                    <span style={{ display: 'flex', gap: 2, minWidth: 0 }}>
+                      {value.map((n: number, i: number) => (
+                        <input key={i} type="number" aria-label={u.name + '.' + 'xyzw'[i]} step="any" value={n}
+                          style={{ width: 52, minWidth: 0 }} onChange={e => {
+                            const next = [...value]
+                            next[i] = Number(e.target.value)
+                            setUniformVal(u.name, next)
+                          }} />
+                      ))}
+                    </span>
                   )}
-                </label>
-              ))
+                </div>
+              })
             )}
           </div>
         </div>

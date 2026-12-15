@@ -117,3 +117,59 @@ test('WebGL2 composes projected decals, local shadows and post-processing in one
   expect(await page.evaluate(() => (window as any).verifyEffects())).toEqual({ changed: true, error: 0, canvases: 1 })
   expect(errors).toEqual([])
 })
+
+test('Shader Studio presets, live uniforms, scene reload and resolution scaling reach WebGL2', async ({ page }) => {
+  const { outputFiles } = await build({
+    bundle: true, write: false, format: 'iife', jsx: 'automatic',
+    stdin: { resolveDir: process.cwd(), contents: `
+      import {createWorld} from './packages/graphics/src'
+      import {makeProject,makeEntity,makeMaterial} from './packages/project-schema/src'
+      import {checkShader} from './apps/editor/src/shaderTemplates'
+      import {SHADER_STUDIO_PRESETS} from './apps/editor/src/ShaderStudio'
+      window.verify=async()=>{
+        for(const shader of SHADER_STUDIO_PRESETS)checkShader(shader.vertex,shader.fragment)
+        const p=makeProject(),box=makeEntity('Box','box'),mat=makeMaterial('Ink','#ffffff')
+        p.settings.performance={resolutionScale:0.5}
+        mat.properties.shader='ink'
+        p.assets.push(mat,{id:'ink',name:'Ink',type:'shader',
+          data:'uniform vec3 u_color; uniform bool u_on; void mainImage(out vec4 c,vec2 uv){c=vec4(u_on ? u_color : vec3(0.),1.);}',
+          properties:{uniforms:{u_color:'#ff0000',u_on:true}}})
+        box.components[0].material=mat.id;p.scenes[0].entities.push(box)
+        const host=document.createElement('div');host.style.cssText='width:320px;height:240px';document.body.append(host)
+        const world=createWorld(host,p),canvas=world.renderer.domElement,gl=canvas.getContext('webgl2')
+        const sample=()=>{
+          world.camera.position.set(0,0,4);world.camera.rotation.set(0,0,0);world.camera.height=4
+          world.render()
+          const pixel=new Uint8Array(4)
+          gl.readPixels(canvas.width/2,canvas.height/2,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel)
+          return [canvas.width,canvas.height,...pixel.slice(0,3)]
+        }
+        try {
+          await world.ready()
+          const red=sample()
+          world.setShaderUniform(box.id,'u_color','#00ff00')
+          world.setResolutionScale(1)
+          const green=sample()
+          host.style.width='400px'
+          world.setShaderUniform('ink','u_on',false)
+          const black=sample()
+          world.load(p,p.activeScene);await world.ready()
+          return [red,green,black,sample(),gl.getError()]
+        } finally {world.dispose();host.remove()}
+      }` },
+  })
+  await page.setContent('<html><body></body></html>')
+  await page.addScriptTag({ content: outputFiles[0].text })
+  const [red, green, black, restored, error] = await page.evaluate(() => (window as any).verify())
+  expect(error).toBe(0)
+  expect([red, green, black, restored].map(p => p.slice(0, 2))).toEqual([
+    [160, 120], [320, 240], [400, 240], [200, 120],
+  ])
+  // Scene lighting and fog affect final brightness, so compare channels.
+  for (const [sample, channel] of [[red, 2], [green, 3], [restored, 2]] as const) {
+    expect(sample[channel]).toBeGreaterThan(150)
+    expect(sample[5 - channel]).toBeLessThan(20)
+    expect(sample[4]).toBeLessThan(20)
+  }
+  expect(Math.max(...black.slice(2))).toBeLessThan(20)
+})

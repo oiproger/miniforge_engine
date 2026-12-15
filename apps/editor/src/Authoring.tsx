@@ -492,8 +492,8 @@ function Settings({ p, edit }: { p: Project; edit: Edit }) {
           <Field label="Smooth shading">
             <input type="checkbox" checked={Boolean(env.smoothShading)} onChange={(e) => patch('smoothShading', e.target.checked)} />
           </Field>
-          <Field label="Resolution scale">
-            <Numeric label="Resolution scale" value={env.resolutionScale ?? 1} min={0.25} max={2} step={0.05} change={(v) => patch('resolutionScale', v)} />
+          <Field label="Scene resolution scale">
+            <Numeric label="Scene resolution scale" value={env.resolutionScale ?? 1} min={0.25} max={2} step={0.05} change={(v) => patch('resolutionScale', v)} />
           </Field>
           <Field label="Pixel ratio limit">
             <Numeric label="Pixel ratio limit" value={env.pixelRatioLimit ?? 1.6} min={0.5} max={4} step={0.1} change={(v) => patch('pixelRatioLimit', v)} />
@@ -621,9 +621,9 @@ function Settings({ p, edit }: { p: Project; edit: Edit }) {
                     }}
                   />
                 </Field>
-                <Field label="Resolution scale">
+                <Field label="Project resolution multiplier">
                   <Numeric
-                    label="Resolution scale"
+                    label="Project resolution multiplier"
                     value={perf.resolutionScale ?? 1}
                     min={0.4}
                     max={1}

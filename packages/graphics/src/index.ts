@@ -1,3 +1,4 @@
+import { collectUniforms, normalizeUniformValue, uniformDefault, type UniformType } from './uniforms'
 import type * as L from 'littlejsengine'
 import { mat3, mat4, quat, vec3 } from 'gl-matrix'
 import { GIBaker, type GI3, type GI2, type GITriangle, type GILight, type GITexture, type GIMaterial } from './baked-gi'
@@ -223,6 +224,8 @@ export function createWorld(
   let shadowFollowCamera = false
   let renderFrameCount = 0
   let resolutionScale = 1
+  let sceneScale = 1
+  let pixelRatioLimit = 1.6
   let lightCullDist = 45
   let particleCullDist = 40
   let animationThrottle = true
@@ -318,57 +321,6 @@ export function createWorld(
     shaders = new Map<string, L.Shader>(),
     customShadersByAsset = new Map<string, L.Shader>()
 
-  const BUILTIN_SHADER_UNIFORMS = new Set([
-    "iTime", "iResolution", "cameraPos", "cameraDir", "viewProj",
-    "lightDir", "lightColor", "ambientFog", "ambientGround", "fogColor",
-    "shadowParams", "fogFade", "materialParams", "emissiveTint",
-    "skyTop", "skyHorizon", "skyBottom", "gelAxes", "premultipliedTexture",
-    "tex", "normalTex", "emissiveTex", "gelTex", "envMap", "envParams", "shadowMap",
-    "mfShadowCount", "mfShadowSlots", "mfShadowMatrices", "mfShadowParameters", "mfGelAxes", "mfGelEnabled",
-    "mfShadow0", "mfShadow1", "mfShadow2", "mfShadow3", "mfGel0", "mfGel1", "mfGel2", "mfGel3",
-  ])
-
-  function parseHexToRgb(hex: string): [number, number, number] | null {
-    const clean = hex.trim().replace(/^#/, "")
-    if (clean.length === 3) {
-      const r = parseInt(clean[0] + clean[0], 16) / 255
-      const g = parseInt(clean[1] + clean[1], 16) / 255
-      const b = parseInt(clean[2] + clean[2], 16) / 255
-      return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b] : null
-    }
-    if (clean.length >= 6) {
-      const r = parseInt(clean.slice(0, 2), 16) / 255
-      const g = parseInt(clean.slice(2, 4), 16) / 255
-      const b = parseInt(clean.slice(4, 6), 16) / 255
-      return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b] : null
-    }
-    return null
-  }
-
-  function normalizeUniformValue(type: string | undefined, raw: any): any {
-    if (typeof raw === "string") {
-      const rgb = parseHexToRgb(raw)
-      if (rgb) return type === "vec4" ? [rgb[0], rgb[1], rgb[2], 1] : rgb
-      const num = Number(raw)
-      if (Number.isFinite(num)) return num
-    }
-    if (type === "bool") return Boolean(raw)
-    if (type === "float") return Number(raw) || 0
-    if (type === "vec2") {
-      if (Array.isArray(raw)) return [Number(raw[0]) || 0, Number(raw[1]) || 0]
-      return [Number(raw?.x) || 0, Number(raw?.y) || 0]
-    }
-    if (type === "vec3") {
-      if (Array.isArray(raw)) return [Number(raw[0]) || 0, Number(raw[1]) || 0, Number(raw[2]) || 0]
-      return [Number(raw?.x ?? raw?.r) || 0, Number(raw?.y ?? raw?.g) || 0, Number(raw?.z ?? raw?.b) || 0]
-    }
-    if (type === "vec4") {
-      if (Array.isArray(raw)) return [Number(raw[0]) || 0, Number(raw[1]) || 0, Number(raw[2]) || 0, raw[3] === undefined ? 1 : Number(raw[3]) || 0]
-      return [Number(raw?.x ?? raw?.r) || 0, Number(raw?.y ?? raw?.g) || 0, Number(raw?.z ?? raw?.b) || 0, raw?.w ?? raw?.a ?? 1]
-    }
-    return raw
-  }
-
   function compileCustomShader(shaderAsset: { id: string; name?: string; data: string; properties?: Record<string, any> }): L.Shader {
     const rawFrag = String(shaderAsset.data || "")
     const rawVert = String(shaderAsset.properties?.vertex || "")
@@ -379,36 +331,13 @@ export function createWorld(
     const skey = shaderAsset.id + "\0" + rawFrag + "\0" + rawVert
     let compiled = shaders.get(skey)
     if (!compiled) {
-      const declRe = /^[ \t]*uniform\s+(float|bool|vec2|vec3|vec4)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;[ \t]*$/gm
-      const initialUniforms: Record<string, any> = {}
-      const stripAndCollect = (src: string) =>
-        src.replace(declRe, (full, uType: string, uName: string) => {
-          if (BUILTIN_SHADER_UNIFORMS.has(uName)) return full
-          if (!(uName in initialUniforms)) {
-            const hasSaved = uName in savedUniforms
-            const fallback =
-              uType === "float"
-                ? 1.0
-                : uType === "bool"
-                  ? false
-                  : uType === "vec2"
-                    ? [0, 0]
-                    : uType === "vec3"
-                      ? [0.22, 0.74, 0.97]
-                      : [1, 1, 1, 1]
-            initialUniforms[uName] = normalizeUniformValue(uType, hasSaved ? savedUniforms[uName] : fallback)
-          }
-          return ""
-        })
-      const cleanFrag = stripAndCollect(rawFrag)
-      const cleanVert = stripAndCollect(rawVert)
+      const types = new Map<string, UniformType>()
+      const cleanFrag = collectUniforms(rawFrag, types)
+      const cleanVert = collectUniforms(rawVert, types)
+      const initialUniforms = Object.fromEntries([...types].map(([name, type]) =>
+        [name, normalizeUniformValue(type, savedUniforms[name] ?? uniformDefault(type))]))
       compiled = new (d.Shader as any)(cleanFrag, cleanVert, initialUniforms) as L.Shader
       shaders.set(skey, compiled)
-    } else {
-      for (const [k, v] of Object.entries(savedUniforms)) {
-        const uType = (compiled as any).uniformTypes?.[k]
-        if (uType) (compiled as any).setUniform?.(k, normalizeUniformValue(uType, v))
-      }
     }
     customShadersByAsset.set(shaderAsset.id, compiled)
     return compiled
@@ -438,7 +367,6 @@ export function createWorld(
     currentSceneId = sceneId ?? initial.activeScene,
     pending: Promise<unknown>[] = [],
     generation = 0,
-    ratio = 1,
     disposed = false
   const v = (p: { x: number; y: number; z: number }) => d.vec3(p.x, p.y, p.z)
   const color = (hex: string, alpha = 1) => {
@@ -1722,6 +1650,9 @@ function applyModelAssetClips(model: any, asset: { properties?: Record<string, a
     textures.clear()
     shaders.forEach((shader) => shader.dispose())
     shaders.clear()
+    customShadersByAsset.clear()
+    softPtcTex?.destroyWebGLTexture()
+    softPtcTex = undefined
     pending = []
   }
   function pointInBounds(p: Vector3, b: { center: Vec3; half: Vec3 }) {
@@ -2290,7 +2221,6 @@ function applyModelAssetClips(model: any, asset: { properties?: Record<string, a
     ;(r as any).frustumCulling = env.frustumCulling !== false
     const perf = p.settings?.performance || {}
     resolutionScale = Math.max(0.4, Math.min(1, Number(perf.resolutionScale ?? 1)))
-    ratio = Math.min(window.devicePixelRatio || 1, 2) * resolutionScale
     lightCullDist = Math.max(0, Number(perf.lightCullDistance ?? 45))
     particleCullDist = Math.max(0, Number(perf.particleCullDistance ?? 40))
     animationThrottle = perf.animationThrottle !== false
@@ -2356,7 +2286,8 @@ function applyModelAssetClips(model: any, asset: { properties?: Record<string, a
       saturation: Number(env.saturation ?? 1),
       toneMapping: env.toneMapping === 'aces' ? 'aces' : 'none',
     })
-    ratio = Math.min(window.devicePixelRatio || 1, env.pixelRatioLimit ?? 1.6) * (env.resolutionScale ?? 1)
+    sceneScale = Math.max(0.25, Math.min(2, env.resolutionScale ?? 1))
+    pixelRatioLimit = Math.max(0.5, Math.min(4, env.pixelRatioLimit ?? 1.6))
     addEntities(scene.entities)
     globalBakedLighting = Boolean(env.bakedLighting)
     if (staticBatching && !options.editor) {
@@ -2549,7 +2480,7 @@ function applyModelAssetClips(model: any, asset: { properties?: Record<string, a
     info.render.calls = d.render(
       Math.max(1, container.clientWidth),
       Math.max(1, container.clientHeight),
-      ratio,
+      Math.min(window.devicePixelRatio || 1, pixelRatioLimit) * sceneScale * resolutionScale,
       hidden,
     )
     // A surface decal is a screen-space projection onto the *visible* scene
@@ -2847,7 +2778,6 @@ function applyModelAssetClips(model: any, asset: { properties?: Record<string, a
     },
     setResolutionScale(scale: number) {
       resolutionScale = Math.max(0.4, Math.min(1, Number(scale || 1)))
-      ratio = Math.min(window.devicePixelRatio || 1, 2) * resolutionScale
     },
     setOptimization(opts: { lightCullDistance?: number; particleCullDistance?: number; animationThrottle?: boolean }) {
       if (opts.lightCullDistance !== undefined) lightCullDist = Math.max(0, opts.lightCullDistance)

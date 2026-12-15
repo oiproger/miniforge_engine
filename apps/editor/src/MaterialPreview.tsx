@@ -216,6 +216,11 @@ export function MaterialPreview({ p, a, compact = false, height }: { p: Project;
   const texAssetId = String(props.map ?? props.texture ?? '')
   const texAsset = p.assets.find((x) => x.id === texAssetId && x.type === 'texture')
 
+  const values = { lightPreset, autoRotate, albedoHex, roughness, metalness, emissiveHex, emissiveInt, opacity, wireframe, unlit }
+  const live = useRef(values)
+  live.current = values
+  const textureData = texAsset?.data
+
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -259,15 +264,15 @@ export function MaterialPreview({ p, a, compact = false, height }: { p: Project;
     gl.bindTexture(gl.TEXTURE_2D, tex)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]))
     let hasTex = 0
-    if (texAsset?.data) {
-      const img = new Image()
+    const img = new Image()
+    if (textureData) {
       img.onload = () => {
         gl.bindTexture(gl.TEXTURE_2D, tex)
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img)
         gl.generateMipmap(gl.TEXTURE_2D)
         hasTex = 1
       }
-      img.src = texAsset.data
+      img.src = textureData
     }
 
     const uMvp = gl.getUniformLocation(prog, 'u_mvp')
@@ -286,6 +291,7 @@ export function MaterialPreview({ p, a, compact = false, height }: { p: Project;
 
     let raf = 0
     const render = () => {
+      const { lightPreset, autoRotate, albedoHex, roughness, metalness, emissiveHex, emissiveInt, opacity, wireframe, unlit } = live.current
       raf = requestAnimationFrame(render)
       if (autoRotate && !rotRef.current.dragging) rotRef.current.yaw += 0.009
       const rect = canvas.getBoundingClientRect()
@@ -356,6 +362,7 @@ export function MaterialPreview({ p, a, compact = false, height }: { p: Project;
 
     return () => {
       cancelAnimationFrame(raf)
+      img.onload = null
       gl.deleteBuffer(b0)
       gl.deleteBuffer(b1)
       gl.deleteBuffer(b2)
@@ -366,7 +373,7 @@ export function MaterialPreview({ p, a, compact = false, height }: { p: Project;
       gl.deleteShader(vs)
       gl.deleteShader(fs)
     }
-  }, [shape, lightPreset, autoRotate, albedoHex, roughness, metalness, emissiveHex, emissiveInt, opacity, wireframe, unlit, texAsset?.data])
+  }, [shape, textureData])
 
   return (
     <div style={{ border: '1px solid var(--border)', borderRadius: 10, overflow: 'hidden', background: '#0d1117', marginBottom: compact ? 8 : 0, flexShrink: 0 }}>
