@@ -2,6 +2,14 @@ import { useEffect, useRef, useLayoutEffect, useState } from 'react'
 import { createWorld, type RenderWorld } from '../../graphics/src'
 import { Vector3 } from '../../graphics/src/scene'
 import {
+  eulerYXZForNormal,
+  groundOffset,
+  orbitCameraPose,
+  terrainNormal,
+  type CameraPose,
+  type ViewportCommandKind,
+} from './commands'
+import {
   brushTerrain,
   ensureTerrainLayers,
   raycastTerrain,
@@ -41,13 +49,33 @@ export interface ScatterBrushConfig {
   assets: string[]
 }
 
+export interface ViewportApi {
+  focus: () => void
+  face: (i: number) => void
+  runCommand: (kind: ViewportCommandKind) => void
+  cameraPose: () => CameraPose
+}
+
+export type {
+  CameraPose,
+  ViewportCommandKind,
+} from './commands'
+
 export interface ViewportProps {
   visible?: boolean
   project: Project
   sceneId?: string
   selectedId: string | null
+  selectedIds?: string[]
   onSelect: (id: string | null, additive?: boolean) => void
+  onSelectMany?: (ids: string[], additive?: boolean) => void
   onTransform: (id: string, transform: Transform) => void
+  /** Group transform for marquee/multi selection: single history entry for every touched entity. */
+  onEntitiesTransform?: (updates: { id: string; transform: Transform }[]) => void
+  onCommandDone?: (kind: ViewportCommandKind, ok: boolean, detail?: string) => void
+  /** Incrementing token triggers a viewport command on the current selection. */
+  command?: { kind: ViewportCommandKind; token: number } | null
+  controllerRef?: { current: ViewportApi | null }
   onDropAsset?: (assetId: string, hitEntityId: string | undefined, worldPos: Vec3) => void
   tool?: 'select' | 'translate' | 'rotate' | 'scale'
   grid?: boolean
@@ -68,9 +96,7 @@ export function SceneViewport(props: ViewportProps) {
     overlay = useRef<HTMLCanvasElement>(null),
     latest = useRef(props)
   latest.current = props
-  const controller = useRef<{ world: RenderWorld; focus: () => void; face: (i: number) => void } | undefined>(
-    undefined,
-  )
+  const controller = useRef<(ViewportApi & { world: RenderWorld }) | undefined>(undefined)
   const [error, setError] = useState('')
   const [dragOver, setDragOver] = useState(false)
   const [navMode, setNavMode] = useState<'orbit' | 'fly'>('orbit')
@@ -148,7 +174,138 @@ export function SceneViewport(props: ViewportProps) {
       return best
     }
     let scatterHover: Vec3 | null = null
+    let marquee: { x0: number; y0: number; x1: number; y1: number } | null = null
+    let groupBaseline: Map<string, { position: Vec3; rotation: Vec3; scale: Vec3 }> | null = null
     let terrainHover: { worldPos: Vec3; gx: number; gz: number } | null = null
+    const sceneNow = () =>
+      (latest.current.sceneId
+        ? latest.current.project.scenes.find((s) => s.id === latest.current.sceneId)
+        : undefined) ?? getScene(latest.current.project)
+    const selectedEntityIds = () => {
+      const explicit = latest.current.selectedIds
+      if (explicit && explicit.length) return explicit
+      return latest.current.selectedId ? [latest.current.selectedId] : []
+    }
+    /** World-space position of a node from a local coordinate snapshot (uses the unchanged parent). */
+    const worldOf = (id: string, local: Vec3) => {
+      const n = world.objects.get(id)
+      if (!n) return new Vector3(local[0], local[1], local[2])
+      const v = new Vector3(local[0], local[1], local[2])
+      return n.parent ? n.parent.localToWorld(v) : v
+    }
+    const descendantIds = (rootId: string) => {
+      const ids: string[] = []
+      const collect = (pid: string) => {
+        for (const ch of sceneNow().entities.filter((e) => e.parent === pid)) {
+          ids.push(ch.id)
+          collect(ch.id)
+        }
+      }
+      collect(rootId)
+      return ids
+    }
+    /** Straight-down surface probe: terrain heightmaps first, then scene meshes via world ray pick. */
+    const probeSurfaceDown = (
+      from: Vector3,
+      exclude: string[],
+    ): { y: number; normal?: [number, number, number] } | null => {
+      const dir: Vec3 = [0, -1, 0]
+      const origin: Vec3 = [from.x, from.y, from.z]
+      let bestY = -Infinity
+      let bestNormal: [number, number, number] | undefined
+      for (const ent of sceneNow().entities) {
+        const tc = ent.components.find((c: any) => c.type === 'terrain' && c.enabled !== false) as Terrain | undefined
+        if (!tc) continue
+        const hit = raycastTerrain(tc, origin, dir, ent.transform)
+        if (hit && hit.worldPos[1] > bestY) {
+          bestY = hit.worldPos[1]
+          bestNormal = terrainNormal(tc, hit.gx, hit.gz)
+        }
+      }
+      const meshHit = (world as any).pickRay?.(from, new Vector3(0, -1, 0), 400, exclude) as
+        | { id: string; distance: number; point: Vec3 }
+        | undefined
+      if (meshHit && meshHit.point[1] > bestY) {
+        bestY = meshHit.point[1]
+        bestNormal = undefined
+      }
+      if (bestY === -Infinity) return null
+      return { y: bestY, normal: bestNormal }
+    }
+    const cameraPose = (): CameraPose => {
+      if (flyActive) return { position: flyPos.toArray(), yaw: flyYaw, pitch: flyPitch }
+      return orbitCameraPose(target.toArray(), yaw, pitch, distance)
+    }
+    const entName = (scene: { entities: { id: string; name: string }[] }, id: string) =>
+      scene.entities.find((e) => e.id === id)?.name ?? id
+    const runCommand = (kind: ViewportCommandKind) => {
+      const done = (ok: boolean, detail?: string) => latest.current.onCommandDone?.(kind, ok, detail)
+      const project = latest.current.project
+      const scene = sceneNow()
+      if (kind === 'camera-to-view') {
+        const ids = selectedEntityIds()
+        const camEntity =
+          scene.entities.find((e) => ids.includes(e.id) && e.components.some((c) => c.type === 'camera')) ??
+          scene.entities.find((e) => e.components.some((c) => c.type === 'camera'))
+        if (!camEntity) {
+          done(false, 'No camera entity in this scene')
+          return
+        }
+        const pose = cameraPose()
+        const updates = [
+          {
+            id: camEntity.id,
+            transform: {
+              position: pose.position as Vec3,
+              rotation: [pose.pitch, pose.yaw, 0] as Vec3,
+              scale: camEntity.transform.scale.slice() as Vec3,
+            },
+          },
+        ]
+        if (latest.current.onEntitiesTransform) latest.current.onEntitiesTransform(updates)
+        else latest.current.onTransform(updates[0].id, updates[0].transform)
+        done(true, camEntity.name)
+        return
+      }
+      const ids = selectedEntityIds()
+      if (!ids.length) {
+        done(false, 'Nothing selected')
+        return
+      }
+      const updates: { id: string; transform: Transform }[] = []
+      for (const id of ids) {
+        const node = world.objects.get(id)
+        const ent = scene.entities.find((e) => e.id === id)
+        if (!node || !ent) continue
+        const base = node.getWorldPosition(new Vector3())
+        const probe = probeSurfaceDown(
+          new Vector3(base.x, base.y + Math.max(0.5, Math.abs(node.scale.y) * 0.5 + 0.5), base.z),
+          [id, ...descendantIds(id)],
+        )
+        if (!probe) continue
+        const mesh = ent.components.find((c) => c.type === 'mesh') as { shape?: string } | undefined
+        const offset = groundOffset(mesh?.shape, node.getWorldScale(new Vector3()).y)
+        const rotation: Vec3 =
+          kind === 'align-surface' && probe.normal
+            ? eulerYXZForNormal(probe.normal, ent.transform.rotation[1])
+            : (ent.transform.rotation.slice() as Vec3)
+        updates.push({
+          id,
+          transform: {
+            position: [base.x, probe.y + offset, base.z],
+            rotation,
+            scale: ent.transform.scale.slice() as Vec3,
+          },
+        })
+      }
+      if (!updates.length) {
+        done(false, 'No surface found below selection')
+        return
+      }
+      if (latest.current.onEntitiesTransform) latest.current.onEntitiesTransform(updates)
+      else latest.current.onTransform(updates[0].id, updates[0].transform)
+      done(true, updates.length === 1 ? entName(scene, updates[0].id) : updates.length + ' entities')
+    }
     let terrainStroke: {
       entityId: string
       data: Terrain
@@ -186,14 +343,18 @@ export function SceneViewport(props: ViewportProps) {
         distance = Math.max(3, 3 * Math.max(s.x, s.y, s.z))
       }
     }
-    controller.current = {
+    const api: ViewportApi & { world: RenderWorld } = {
       world,
       focus,
       face(i) {
         yaw = i === 0 ? Math.PI / 2 : 0
         pitch = i === 1 ? Math.PI / 2 - 0.001 : 0
       },
+      runCommand,
+      cameraPose,
     }
+    controller.current = api
+    if (latest.current.controllerRef) latest.current.controllerRef.current = api
     const project = (p: Vector3) => world.projectPoint(p)
     function line(a: Vector3, b: Vector3, color: string, width = 1) {
       const p = project(a),
@@ -386,6 +547,20 @@ export function SceneViewport(props: ViewportProps) {
         }
       }
       handles = []
+      if (marquee) {
+        const mx = Math.min(marquee.x0, marquee.x1),
+          my = Math.min(marquee.y0, marquee.y1),
+          mw = Math.abs(marquee.x1 - marquee.x0),
+          mh = Math.abs(marquee.y1 - marquee.y0)
+        ctx.save()
+        ctx.setLineDash([5, 4])
+        ctx.strokeStyle = '#8ee6ff'
+        ctx.lineWidth = 1.4
+        ctx.strokeRect(mx, my, mw, mh)
+        ctx.fillStyle = 'rgba(88, 216, 255, 0.12)'
+        ctx.fillRect(mx, my, mw, mh)
+        ctx.restore()
+      }
       const node = world.objects.get(latest.current.selectedId ?? '')
       if (tb?.enabled && selTerrain) return
       if (!node) return
@@ -582,17 +757,34 @@ export function SceneViewport(props: ViewportProps) {
           }
         }
         const n = world.objects.get(latest.current.selectedId ?? '')
+        const marqueeMode =
+          e.button === 0 &&
+          e.shiftKey &&
+          latest.current.tool === 'select' &&
+          !h &&
+          !sbNow?.enabled &&
+          !tbNow?.enabled &&
+          navModeRef.current !== 'fly'
         drag = {
           x: e.offsetX,
           y: e.offsetY,
           lastX: e.offsetX,
           lastY: e.offsetY,
           axis: h?.axis ?? -1,
-          mode: h ? latest.current.tool! : e.button === 2 || (navModeRef.current === 'fly' && e.button === 0) ? 'fly' : e.button === 1 || e.shiftKey ? 'pan' : 'orbit',
+          mode: h
+            ? latest.current.tool!
+            : marqueeMode
+              ? 'marquee'
+              : e.button === 2 || (navModeRef.current === 'fly' && e.button === 0)
+                ? 'fly'
+                : e.button === 1 || e.shiftKey
+                  ? 'pan'
+                  : 'orbit',
           amount: distance * 0.1,
           dx: h ? h.x - h.ax : 0,
           dy: h ? h.y - h.ay : 0,
         }
+        if (marqueeMode) marquee = { x0: e.offsetX, y0: e.offsetY, x1: e.offsetX, y1: e.offsetY }
         if (h && n) {
           drag.id = n.id
           drag.transform = {
@@ -600,7 +792,21 @@ export function SceneViewport(props: ViewportProps) {
             rotation: n.rotation.toArray(),
             scale: n.scale.toArray(),
           }
-        }
+          // Group translate: snapshot every selected entity so one drag moves them together.
+          const ids = selectedEntityIds()
+          if (latest.current.tool === 'translate' && ids.length > 1) {
+            groupBaseline = new Map()
+            for (const gid of ids) {
+              const g = world.objects.get(gid)
+              if (g)
+                groupBaseline.set(gid, {
+                  position: g.position.toArray(),
+                  rotation: g.rotation.toArray(),
+                  scale: g.scale.toArray(),
+                })
+            }
+          } else groupBaseline = null
+        } else groupBaseline = null
       },
       opts,
     )
@@ -677,7 +883,9 @@ export function SceneViewport(props: ViewportProps) {
           dy = e.offsetY - drag.lastY
         drag.lastX = e.offsetX
         drag.lastY = e.offsetY
-        if (drag.mode === 'fly') {
+        if (drag.mode === 'marquee') {
+          marquee = { x0: drag.x, y0: drag.y, x1: e.offsetX, y1: e.offsetY }
+        } else if (drag.mode === 'fly') {
           flyYaw -= dx * 0.005
           flyPitch = Math.min(1.52, Math.max(-1.52, flyPitch - dy * 0.005))
         } else if (drag.mode === 'orbit') {
@@ -701,6 +909,21 @@ export function SceneViewport(props: ViewportProps) {
             delta = Math.round(delta / step) * step
           }
           n[key][axis] = drag.transform[key][drag.axis] + delta
+          if (key === 'position' && groupBaseline && groupBaseline.size > 1) {
+            // Apply the primary entity's world delta to every other selected entity.
+            const nowW = worldOf(drag.id, n.position.toArray())
+            const beforeW = worldOf(drag.id, drag.transform.position)
+            const d3 = new Vector3(nowW.x - beforeW.x, nowW.y - beforeW.y, nowW.z - beforeW.z)
+            for (const [gid, base] of groupBaseline) {
+              if (gid === drag.id) continue
+              const g = world.objects.get(gid)
+              if (!g) continue
+              const bw = worldOf(gid, base.position)
+              const targetW = new Vector3(bw.x + d3.x, bw.y + d3.y, bw.z + d3.z)
+              const local = g.parent ? g.parent.worldToLocal(targetW) : targetW
+              g.position.set(local.x, local.y, local.z)
+            }
+          }
         }
       },
       opts,
@@ -724,8 +947,52 @@ export function SceneViewport(props: ViewportProps) {
           drag = undefined
           return
         }
+        if (drag.mode === 'marquee' && marquee) {
+          const r = marquee
+          marquee = null
+          drag = undefined
+          const x0 = Math.min(r.x0, r.x1),
+            x1 = Math.max(r.x0, r.x1),
+            y0 = Math.min(r.y0, r.y1),
+            y1 = Math.max(r.y0, r.y1)
+          if (x1 - x0 > 4 || y1 - y0 > 4) {
+            const picked: string[] = []
+            for (const ent of sceneNow().entities) {
+              const node = world.objects.get(ent.id)
+              if (!node || !node.active) continue
+              const q = world.projectPoint(node.getWorldPosition(new Vector3()))
+              if (!q) continue
+              if (q.x >= x0 && q.x <= x1 && q.y >= y0 && q.y <= y1) picked.push(ent.id)
+            }
+            latest.current.onSelectMany?.(picked, true)
+          }
+          return
+        }
+        marquee = null
         if (drag.id) {
           const n = world.objects.get(drag.id)
+          if (groupBaseline && groupBaseline.size > 1 && latest.current.onEntitiesTransform) {
+            const updates: { id: string; transform: Transform }[] = []
+            for (const [gid, base] of groupBaseline) {
+              const g = world.objects.get(gid)
+              if (g)
+                updates.push({
+                  id: gid,
+                  transform: {
+                    position: g.position.toArray(),
+                    rotation: base.rotation,
+                    scale: base.scale,
+                  },
+                })
+            }
+            groupBaseline = null
+            if (updates.length) {
+              latest.current.onEntitiesTransform(updates)
+              drag = undefined
+              return
+            }
+          }
+          groupBaseline = null
           if (n)
             latest.current.onTransform(n.id, {
               position: n.position.toArray(),
@@ -757,6 +1024,8 @@ export function SceneViewport(props: ViewportProps) {
       events.abort()
       cancelAnimationFrame(raf)
       controller.current = undefined
+      if (latest.current.controllerRef?.current)
+        latest.current.controllerRef.current = null
       world.dispose()
     }
   }, [])
@@ -770,6 +1039,9 @@ export function SceneViewport(props: ViewportProps) {
   useEffect(() => {
     if (props.focusToken) controller.current?.focus()
   }, [props.focusToken])
+  useEffect(() => {
+    if (props.command?.token) controller.current?.runCommand(props.command.kind)
+  }, [props.command?.token])
   return (
     <div
       style={{
