@@ -218,6 +218,7 @@ function BehaviorPicker({
     return () => {
       window.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey)
+      window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }
   }, [open])
@@ -325,6 +326,7 @@ export function Inspector({
     return () => {
       window.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey)
+      window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
     }
   }, [adding])
