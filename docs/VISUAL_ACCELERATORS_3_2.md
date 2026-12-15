@@ -43,11 +43,47 @@ exported games only change where a preset writes scene environment values
   `atmosphereFields` in tests), so switching looks never leaves stale values.
 - Preset chips render a sky-to-fog gradient swatch previewing the mood.
 
+## Audio, Physics & Gizmo Clarity
+
+- **3D spatial audio radius visualization**: entities with an **Audio Source**
+  component draw a three-ring wireframe sphere in the viewport (equator +
+  two meridians) sized by the audible radius, plus a dashed inner ring at the
+  reference distance and an `AUDIO · R…` label. Non-spatial (`2D`) emitters
+  show the label only. The radius is fully configurable per component.
+- **Audio emitter runtime**: `Audio Source` components now actually emit — on
+  scene load each enabled, auto-play emitter starts through the Web Audio 3D
+  mixer with HRTF panning, inverse distance model, ref distance / radius /
+  rolloff mapping (`emitterOptions`, pure + unit-tested), loop, pitch, bus
+  (`sfx` / `ambient` / `ui`) and volume. Voices are stopped with the entity.
+- **Reverb / music trigger zones**: new **Reverb / Music Zone** component
+  (box or sphere volume). While the audio listener is inside, the zone
+  crossfades a global reverb send (`reverb` mode, amount + fade time) or
+  fades in a looped music/ambience bed (`music` / `ambience` modes with clip,
+  volume, fade time). Exiting reverses the effect. `Trigger once` consumes
+  the zone on first entry. The runtime emits `zone.enter` / `zone.exit`
+  events and calls `onZoneEnter` / `onZoneExit` script lifecycle hooks;
+  `api.audio.setReverb / playMusic / stopMusic` expose the same machinery to
+  scripts. Zones reset (reverb zeroed, zones cleared) on scene unload.
+- **Clear wireframe gizmos**:
+  - Trigger colliders now render as **dashed amber** boxes with a `TRIGGER`
+    tag, clearly distinct from solid collider boxes (green, as before).
+  - **NavGrid** zones draw a cyan bounds rectangle around the grid extent
+    with a `NAVGRID cols×rows` label on top of the existing cell overlay
+    and off-mesh links.
+  - Reverb/music zones draw violet box (or sphere) wireframes labeled with
+    their mode (`REVERB ZONE`, `MUSIC ZONE`, `AMBIENCE ZONE`).
+- All gizmos draw through the shared `line` / `tag` / `ring3d` helpers on
+  the existing helpers overlay and respect the *Toggle viewport helpers*
+  switch.
+
 ## Tests
 
 - `apps/editor/src/hudLayoutMath.test.ts` (11 cases): anchor pin fractions,
   corner/center/edge re-anchoring, inward-offset preference, hysteresis,
   box-stability round-trip for every anchor, guide snapping.
+- `packages/project-schema/src/zones.test.ts` (5 cases): reverb zone defaults,
+  box containment per axis, sphere containment, spatial emitter option
+  mapping, non-spatial / unknown-field fallbacks and clamps.
 - `apps/editor/src/atmospherePresets.test.ts` (9 cases): five curated looks,
   full-field coverage, per-preset assertions (fog/ambient/post-fx ranges),
   in-place application, swatch gradients.
@@ -55,4 +91,4 @@ exported games only change where a preset writes scene environment values
   bottom-right with readout and guide visibility transitions; five chips
   applying fog (Noir Night) and resolution scale (Retro PS1) in the live
   settings panel.
-- Full suite: typecheck, lint, 171 Vitest tests.
+- Full suite: typecheck, lint, Vitest unit tests.

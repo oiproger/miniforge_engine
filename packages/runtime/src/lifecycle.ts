@@ -22,6 +22,10 @@ export interface ScriptLifecycle {
   onTriggerStay?(other: string, deltaTime: number): void
   /** Called when a trigger overlap ends with another entity. */
   onTriggerExit?(other: string): void
+  /** Called when the audio listener enters a Reverb / Music Zone. */
+  onZoneEnter?(zoneId: string): void
+  /** Called when the audio listener exits a Reverb / Music Zone. */
+  onZoneExit?(zoneId: string): void
   /** Called when the entity is clicked or interacted with under the crosshair. */
   onPointerClick?(): void
 }

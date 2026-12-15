@@ -30,6 +30,9 @@ export class AudioEngine {
   private voices = new Map<string, ActiveVoice>()
   private seq = 0
   private muted = false
+  private reverbSend?: ConvolverNode
+  private reverbWet?: GainNode
+  private musicHandle = ''
 
   constructor(private project: Project) {}
 
@@ -204,6 +207,70 @@ export class AudioEngine {
     const v = Math.max(0, volume)
     if (fadeSeconds <= 0) voice.gain.gain.setValueAtTime(v, this.ctx.currentTime)
     else voice.gain.gain.setTargetAtTime(v, this.ctx.currentTime, fadeSeconds)
+  }
+
+  /**
+   * Global reverb send: a generated impulse-response convolver fed by all buses,
+   * mixed back under the dry signal. `amount` 0..1 is the wet mix target.
+   */
+  setReverb(amount: number, fadeSeconds = 0.8) {
+    const ctx = this.ensureContext()
+    if (!ctx) return
+    if (!this.reverbSend || !this.reverbWet) {
+      const conv = ctx.createConvolver()
+      conv.normalize = true
+      conv.buffer = this.impulseResponse()
+      const wet = ctx.createGain()
+      wet.gain.value = 0
+      conv.connect(wet)
+      wet.connect(ctx.destination)
+      for (const bus of Object.values(this.buses)) bus?.connect(conv)
+      this.reverbSend = conv
+      this.reverbWet = wet
+    }
+    const wet = Math.max(0, Math.min(1, Number(amount) || 0))
+    this.reverbWet.gain.setTargetAtTime(wet, ctx.currentTime, Math.max(0.05, fadeSeconds))
+  }
+
+  /** Synthetic hall impulse response (exponentially decaying stereo noise). */
+  private impulseResponse(seconds = 2.1, decay = 3.4): AudioBuffer {
+    const ctx = this.ctx!
+    const rate = ctx.sampleRate
+    const len = Math.max(1, Math.floor(rate * seconds))
+    const buf = ctx.createBuffer(2, len, rate)
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buf.getChannelData(ch)
+      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay)
+    }
+    return buf
+  }
+
+  /** Looping music/ambience bed managed separately from one-shot spatial voices. */
+  playMusic(assetId?: string, options: { volume?: number; fadeTime?: number; bus?: AudioBus } = {}): string {
+    if (this.musicHandle) this.stop(this.musicHandle)
+    this.musicHandle = ''
+    const target = Math.max(0, Math.min(1, Number(options.volume ?? 0.8)))
+    const handle = this.play(assetId, { volume: 0, loop: true, bus: options.bus ?? 'ambient' })
+    if (!handle) return ''
+    this.musicHandle = handle
+    this.setVolume(handle, target, Math.max(0.05, Number(options.fadeTime ?? 0.8)))
+    return handle
+  }
+
+  /** Fade the current music bed out, then release the voice. */
+  stopMusic(fadeSeconds = 0.8) {
+    const handle = this.musicHandle
+    if (!handle) return
+    this.musicHandle = ''
+    const fade = Math.max(0.05, fadeSeconds)
+    this.setVolume(handle, 0, fade)
+    if (typeof window !== 'undefined' && this.ctx) {
+      window.setTimeout(() => {
+        if (!this.musicHandle || this.musicHandle !== handle) this.stop(handle)
+      }, fade * 1000 + 120)
+    } else {
+      this.stop(handle)
+    }
   }
 
   setSemitones(handle: string, semitones: number) {
