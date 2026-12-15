@@ -802,6 +802,10 @@ export interface MultiplayerSettings {
   autoStartLanServer?: boolean
   lanPort?: number
   preferredRole?: "host" | "client"
+  /** Show the built-in Lobby / Server Browser UI on the menu screen (v3.2). */
+  lobbyUI?: boolean
+  /** Rooms created by the built-in lobby are public (listed in the browser) by default. */
+  lobbyPublic?: boolean
 }
 
 export interface SteamAchievementDef {
