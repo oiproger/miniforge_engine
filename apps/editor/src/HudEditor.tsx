@@ -35,6 +35,7 @@ import {
 } from '../../../packages/project-schema/src'
 import { AssetSelect } from './Inspector'
 import { Color, Field, Numeric } from './Fields'
+import { clamp, resolvePlacement, snapAxis, type ElementBox } from './hudLayoutMath'
 import './hud.css'
 
 type Edit = (change: (draft: Project) => void) => void
@@ -109,6 +110,34 @@ function ensureScreen(p: Project, s: UIScreen) {
   p.screens.push({ ...s })
   p.ui.push(...starter(s))
   if (s.phase === 'playing') for (const el of p.ui) if (!el.screen) el.screen = s.id
+}
+
+/** Visual 3x3 anchor picker — replaces the plain anchor dropdown. */
+function AnchorPad({ value, change }: { value: Anchor; change: (a: Anchor) => void }) {
+  return (
+    <div className="anchor-pad" role="radiogroup" aria-label="Anchor position">
+      {anchors.map((a) => {
+        const [vertical, horizontal = 'center'] = a.split('-')
+        return (
+          <button
+            key={a}
+            type="button"
+            role="radio"
+            aria-checked={value === a}
+            aria-label={'Anchor ' + a.replace('-', ' ')}
+            title={a.replace('-', ' ')}
+            className={'anchor-dot' + (value === a ? ' on' : '')}
+            style={{
+              justifyContent:
+                horizontal === 'left' ? 'flex-start' : horizontal === 'right' ? 'flex-end' : 'center',
+              alignItems: vertical === 'top' ? 'flex-start' : vertical === 'bottom' ? 'flex-end' : 'center',
+            }}
+            onClick={() => change(a)}
+          />
+        )
+      })}
+    </div>
+  )
 }
 
 function ElementProperties({
@@ -337,17 +366,7 @@ function ElementProperties({
       {!el.parentId && (
         <>
           <Field label="Anchor">
-            <select
-              aria-label="Anchor"
-              value={el.anchor || 'top-left'}
-              onChange={(e) => patch({ anchor: e.target.value as Anchor, x: 0, y: 0 })}
-            >
-              {anchors.map((k) => (
-                <option key={k} value={k}>
-                  {k.replace('-', ' ')}
-                </option>
-              ))}
-            </select>
+            <AnchorPad value={el.anchor || 'top-left'} change={(a) => patch({ anchor: a, x: 0, y: 0 })} />
           </Field>
           <div className="hud-double">
             {number('x', 'X (%)', 0, -100, 100)}
@@ -430,19 +449,25 @@ function Canvas({
   items: UIElement[]
   selected: string
   select: (id: string) => void
-  move: (id: string, x: number, y: number) => void
+  move: (id: string, x: number, y: number, anchor?: Anchor) => void
 }) {
   const stage = useRef<HTMLDivElement>(null)
   const drag = useRef<{
     id: string
     cx: number
     cy: number
+    anchor: Anchor
+    box: ElementBox
+    start: { x: number; y: number; anchor: Anchor }
+  } | null>(null)
+  const [offset, offsetTo] = useState<{
+    id: string
     x: number
     y: number
-    dx: number
-    dy: number
+    anchor: Anchor
+    snapX: number | null
+    snapY: number | null
   } | null>(null)
-  const [offset, offsetTo] = useState<{ id: string; x: number; y: number } | null>(null)
   const [portrait, orient] = useState(false)
   function start(e: PointerEvent<HTMLElement>, el: UIElement) {
     if (e.button !== 0) return
@@ -451,36 +476,58 @@ function Canvas({
     select(el.id)
     if (el.parentId) return
     e.currentTarget.setPointerCapture(e.pointerId)
+    const box = e.currentTarget.getBoundingClientRect()
+    const frame: ElementBox = {
+      left: (box.left - rect.left) / rect.width,
+      top: (box.top - rect.top) / rect.height,
+      width: box.width / rect.width,
+      height: box.height / rect.height,
+    }
+    const anchor = el.anchor || 'top-left'
     drag.current = {
       id: el.id,
       cx: e.clientX,
       cy: e.clientY,
-      x: el.x,
-      y: el.y,
-      dx: (100 / rect.width) * (el.anchor?.endsWith('right') ? -1 : 1),
-      dy: (100 / rect.height) * (el.anchor?.startsWith('bottom') ? -1 : 1),
+      anchor,
+      box: frame,
+      start: resolvePlacement(frame, anchor),
     }
   }
   function position(e: PointerEvent) {
     const d = drag.current
-    if (!d) return null
+    const rect = stage.current?.getBoundingClientRect()
+    if (!d || !rect?.width || !rect.height) return null
+    const left = d.box.left + (e.clientX - d.cx) / rect.width
+    const top = d.box.top + (e.clientY - d.cy) / rect.height
+    const snapH = snapAxis([left, left + d.box.width / 2, left + d.box.width])
+    const snapV = snapAxis([top, top + d.box.height / 2, top + d.box.height])
+    const placement = resolvePlacement(
+      { ...d.box, left: left + snapH.shift, top: top + snapV.shift },
+      d.anchor,
+    )
+    d.anchor = placement.anchor
     return {
       id: d.id,
-      x: round(Math.min(100, Math.max(-100, d.x + (e.clientX - d.cx) * d.dx))),
-      y: round(Math.min(100, Math.max(-100, d.y + (e.clientY - d.cy) * d.dy))),
+      x: clamp(round(placement.x), -100, 100),
+      y: clamp(round(placement.y), -100, 100),
+      anchor: placement.anchor,
+      snapX: snapH.snapped,
+      snapY: snapV.snapped,
     }
   }
   function finish(e: PointerEvent) {
     const pos = position(e),
       d = drag.current
-    if (pos && d && (pos.x !== d.x || pos.y !== d.y)) move(pos.id, pos.x, pos.y)
+    if (pos && d && (pos.x !== d.start.x || pos.y !== d.start.y || pos.anchor !== d.start.anchor))
+      move(pos.id, pos.x, pos.y, pos.anchor)
     drag.current = null
     offsetTo(null)
   }
   function renderItem(el: UIElement): React.ReactNode {
-    const pos = offset?.id === el.id ? offset : el
+    const preview = offset && offset.id === el.id ? offset : null
+    const pos = preview ?? el
     const style: CSSProperties = {
-      ...anchorStyle(el.anchor, pos.x, pos.y),
+      ...anchorStyle(preview?.anchor || el.anchor, pos.x, pos.y),
       color: el.color || 'white',
       backgroundColor: el.background || (el.type === 'blur' ? 'rgba(18, 26, 32, 0.35)' : el.type === 'html' ? 'transparent' : undefined),
       backdropFilter: Number(el.backdropBlur ?? (el.type === 'blur' ? 12 : 0)) > 0 ? `blur(${Number(el.backdropBlur ?? 12)}px)` : undefined,
@@ -584,12 +631,38 @@ function Canvas({
       </div>
       <div className="hud-stage-wrap">
         <div
-          className={'hud-stage ' + (portrait ? 'portrait' : 'landscape')}
+          aria-hidden
+          className={'hud-ghost ' + (portrait ? 'ghost-landscape' : 'ghost-portrait')}
+          data-ratio={portrait ? '16:9' : '9:16'}
+        />
+        <div
+          className={'hud-stage ' + (portrait ? 'portrait' : 'landscape') + (offset ? ' dragging' : '')}
           style={{ backgroundColor: screen.background || undefined }}
           ref={stage}
         >
+          <div className="hud-guides" aria-hidden>
+            {[0, 3, 50, 97, 100].map((g) => (
+              <i
+                key={'v' + g}
+                className={'gv' + (offset?.snapX === g / 100 ? ' on' : '')}
+                style={{ left: g === 100 ? 'calc(100% - 1px)' : g + '%' }}
+              />
+            ))}
+            {[0, 3, 50, 97, 100].map((g) => (
+              <i
+                key={'h' + g}
+                className={'gh' + (offset?.snapY === g / 100 ? ' on' : '')}
+                style={{ top: g === 100 ? 'calc(100% - 1px)' : g + '%' }}
+              />
+            ))}
+          </div>
           {screen.safeArea !== false && <div className="hud-safe-area" aria-hidden />}
           {items.filter((el) => !el.parentId).map(renderItem)}
+          {offset && (
+            <span className="hud-readout" aria-hidden>
+              {offset.anchor.replace('-', ' ')} · x {round(offset.x)} · y {round(offset.y)}
+            </span>
+          )}
         </div>
       </div>
     </div>
@@ -785,7 +858,7 @@ export default function InterfaceForm({
           items={items}
           selected={selected}
           select={select}
-          move={(id, x, y) => patchElement(id, { x, y })}
+          move={(id, x, y, anchor) => patchElement(id, anchor ? { x, y, anchor } : { x, y })}
         />
         <div className="hud-create-element">
           <select aria-label="UI element type" value={kind} onChange={(e) => setKind(e.target.value)}>

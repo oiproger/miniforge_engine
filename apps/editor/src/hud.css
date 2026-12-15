@@ -154,6 +154,7 @@
 }
 .hud-stage-wrap {
   container-type: size;
+  position: relative;
   flex: 1;
   min-height: 160px;
   display: grid;
@@ -163,8 +164,37 @@
   background-image: radial-gradient(#393b3e 1px, transparent 1px);
   background-size: 10px 10px;
 }
+.hud-ghost {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 0;
+  border: 1px dashed #8d60445c;
+  border-radius: 6px;
+  pointer-events: none;
+  background: repeating-linear-gradient(135deg, #ffffff08 0 6px, transparent 6px 12px);
+}
+.hud-ghost::after {
+  content: attr(data-ratio);
+  position: absolute;
+  top: 4px;
+  right: 7px;
+  font-size: 10px;
+  color: #c9a07799;
+  letter-spacing: 0.08em;
+}
+.hud-ghost.ghost-portrait {
+  aspect-ratio: 9 / 16;
+  width: min(100cqw, 56.25cqh);
+}
+.hud-ghost.ghost-landscape {
+  aspect-ratio: 16 / 9;
+  width: min(100cqw, 177.777cqh);
+}
 .hud-stage {
   position: relative;
+  z-index: 1;
   overflow: hidden;
   box-shadow:
     0 0 0 1px #53575b,
@@ -190,6 +220,82 @@
   inset: 3%;
   border: 1px dashed #aeb8b54d;
   pointer-events: none;
+}
+.hud-guides {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.hud-stage.dragging .hud-guides {
+  opacity: 1;
+}
+.hud-guides i {
+  position: absolute;
+  background: #9cabb03d;
+}
+.hud-guides i.gv {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+}
+.hud-guides i.gh {
+  left: 0;
+  right: 0;
+  height: 1px;
+}
+.hud-guides i.on {
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+}
+.hud-readout {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 6;
+  pointer-events: none;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: #101518cc;
+  border: 1px solid #8d60448c;
+  color: #e8e2d6;
+  white-space: nowrap;
+}
+.anchor-pad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin-top: 2px;
+}
+.anchor-dot {
+  height: 24px;
+  min-width: 0;
+  border: 1px solid #53575b;
+  border-radius: 6px;
+  background: #232a2f;
+  display: flex;
+  padding: 3px;
+  cursor: pointer;
+}
+.anchor-dot::after {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #9cabb080;
+}
+.anchor-dot:hover {
+  border-color: #8d6044;
+}
+.anchor-dot.on {
+  border-color: var(--accent);
+  background: #8d60442e;
+}
+.anchor-dot.on::after {
+  background: var(--accent);
 }
 .mf-hud-dialog button.hud-item {
   position: absolute;

@@ -30,8 +30,8 @@
 
 ## v3.2 — Lightweight Visual & Gameplay Accelerators
 
-* **Visual HUD Layout Editor**: drag-and-drop HUD anchor positioning with 16:9 / 9:16 preview guides instead of manual percentage inputs.
-* **1-Click Atmosphere & Lighting Presets**: curated `Environment + Sky + Fog + Post-FX` presets (Sunny Day, Noir Night, Sunset, Retro PS1, Foggy Horror).
+* **Visual HUD Layout Editor**: drag-and-drop HUD anchor positioning with 16:9 / 9:16 preview guides instead of manual percentage inputs. → *shipped (drag-to-reanchor with magnetic guides and live anchor/x/y readout, 3×3 anchor pad, dual-orientation ghost frame): [docs/VISUAL_ACCELERATORS_3_2.md](docs/VISUAL_ACCELERATORS_3_2.md).*
+* **1-Click Atmosphere & Lighting Presets**: curated `Environment + Sky + Fog + Post-FX` presets (Sunny Day, Noir Night, Sunset, Retro PS1, Foggy Horror). → *shipped (full-look presets with swatch chips in Project settings): [docs/VISUAL_ACCELERATORS_3_2.md](docs/VISUAL_ACCELERATORS_3_2.md).*
 * **Audio, Physics & Gizmo Clarity**: 3D spatial audio radius visualization in viewport, reverb/music trigger zones, and clear wireframe gizmos for Colliders, Triggers, and NavGrid.
 * **Multiplayer Lobby QoL**: ready-to-use in-game Lobby / Server Browser UI widget (Create/Join/Ready/Start) plus `maxPlayers` slot limits, room passwords, and configurable room discovery that exposes only intended public rooms.
 

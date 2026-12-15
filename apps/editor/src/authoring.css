@@ -1429,3 +1429,16 @@
   font-family: monospace;
 }
 .mf-db-grid p { margin: 10px; color: var(--muted); }
+
+/* v3.2: 1-click atmosphere presets (env + sky + fog + post-fx) */
+.mf-atmo-presets {
+  margin-bottom: 10px;
+}
+.mf-atmo-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid #ffffff30;
+  display: inline-block;
+  flex: 0 0 auto;
+}
