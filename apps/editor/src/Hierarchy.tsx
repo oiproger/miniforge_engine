@@ -140,7 +140,7 @@ export default function Hierarchy({ project, selection, select, change, add, con
         <Search size={13} />
         <input
           aria-label="Search hierarchy"
-          placeholder="Search hierarchy..."
+          placeholder="Search by name or #tag..."
           value={search}
           onChange={(e) => query(e.target.value)}
         />
@@ -153,7 +153,19 @@ export default function Hierarchy({ project, selection, select, change, add, con
         </button>
         {open &&
           (search
-            ? scene.entities.filter((e) => e.name.toLowerCase().includes(search.toLowerCase()))
+            ? scene.entities.filter((e) => {
+                const q = search.toLowerCase()
+                if (q.startsWith('#')) {
+                  const tag = q.slice(1)
+                  const tags = Array.isArray(e.properties?.tags) ? e.properties.tags : []
+                  return tags.some((t: string) => t.toLowerCase().includes(tag))
+                }
+                const tags = Array.isArray(e.properties?.tags) ? e.properties.tags : []
+                return (
+                  e.name.toLowerCase().includes(q) ||
+                  tags.some((t: string) => t.toLowerCase().includes(q))
+                )
+              })
             : scene.entities.filter((e) => !e.parent)
           ).map((e) => row(e, 0))}
       </div>

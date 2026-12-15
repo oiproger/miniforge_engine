@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { ChevronDown, ChevronRight, Trash2, type LucideIcon } from 'lucide-react'
+import { ChevronDown, ChevronRight, Copy, Trash2, type LucideIcon } from 'lucide-react'
 
 export function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -75,6 +75,7 @@ export function Section({
   icon: Icon,
   children,
   remove,
+  copy,
   enabled,
   toggle,
   initial = true,
@@ -83,6 +84,7 @@ export function Section({
   icon: LucideIcon
   children: ReactNode
   remove?: () => void
+  copy?: () => void
   enabled?: boolean
   toggle?: () => void
   initial?: boolean
@@ -104,6 +106,11 @@ export function Section({
             checked={enabled !== false}
             onChange={toggle}
           />
+        )}
+        {copy && (
+          <button className="mf-icon mf-copy" title={'Copy ' + name} aria-label={'Copy ' + name} onClick={copy}>
+            <Copy size={12} />
+          </button>
         )}
         {remove && (
           <button className="mf-icon mf-remove" title={'Remove ' + name} onClick={remove}>
