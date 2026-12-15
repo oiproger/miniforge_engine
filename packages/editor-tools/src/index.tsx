@@ -1,10 +1,16 @@
 import { useEffect, useRef, useLayoutEffect, useState } from 'react'
+import { quat, vec3 } from 'gl-matrix'
 import { createWorld, type RenderWorld } from '../../graphics/src'
 import { Vector3 } from '../../graphics/src/scene'
 import {
   eulerYXZForNormal,
+  gizmoAxisWorld,
   groundOffset,
   orbitCameraPose,
+  rotatePointAroundPivot,
+  rotatedLocalEuler,
+  scalePointAroundPivot,
+  scaledLocalScale,
   terrainNormal,
   type CameraPose,
   type ViewportCommandKind,
@@ -176,6 +182,8 @@ export function SceneViewport(props: ViewportProps) {
     let scatterHover: Vec3 | null = null
     let marquee: { x0: number; y0: number; x1: number; y1: number } | null = null
     let groupBaseline: Map<string, { position: Vec3; rotation: Vec3; scale: Vec3 }> | null = null
+    /** Shared pivot for group rotate/scale: world position of the primary entity at drag start. */
+    let groupPivot: Vec3 | null = null
     let terrainHover: { worldPos: Vec3; gx: number; gz: number } | null = null
     const sceneNow = () =>
       (latest.current.sceneId
@@ -792,11 +800,34 @@ export function SceneViewport(props: ViewportProps) {
             rotation: n.rotation.toArray(),
             scale: n.scale.toArray(),
           }
-          // Group translate: snapshot every selected entity so one drag moves them together.
+          // Group transform: snapshot the selection so one drag moves/rotates/scales it together.
+          // Members are the topmost selected entities — descendants follow their parents through
+          // the hierarchy instead of being transformed twice.
           const ids = selectedEntityIds()
-          if (latest.current.tool === 'translate' && ids.length > 1) {
+          if (latest.current.tool !== 'select' && ids.length > 1) {
+            const dragId = drag.id
+            const sel = new Set(ids)
+            const scene = sceneNow()
+            const parentOf = (id: string) => scene.entities.find((e2) => e2.id === id)?.parent
+            const hasSelectedAncestor = (id: string) => {
+              for (let p = parentOf(id); p; p = parentOf(p)) if (sel.has(p)) return true
+              return false
+            }
+            const topmost = ids.filter((id) => !hasSelectedAncestor(id))
+            const primaryAncestors = new Set<string>()
+            for (let p = parentOf(dragId); p; p = parentOf(p)) primaryAncestors.add(p)
+            let members: string[]
+            if (latest.current.tool === 'rotate') {
+              // Rigid world-space rotation: every topmost selected entity rotates about the
+              // shared pivot; their descendants (the primary included, when parented) follow.
+              members = topmost
+            } else {
+              // translate/scale: the primary is driven by the per-axis gizmo path, so it and its
+              // selected ancestors stay out of the group snapshot to avoid double transforms.
+              members = topmost.filter((id) => id !== dragId && !primaryAncestors.has(id))
+            }
             groupBaseline = new Map()
-            for (const gid of ids) {
+            for (const gid of members) {
               const g = world.objects.get(gid)
               if (g)
                 groupBaseline.set(gid, {
@@ -805,8 +836,15 @@ export function SceneViewport(props: ViewportProps) {
                   scale: g.scale.toArray(),
                 })
             }
-          } else groupBaseline = null
-        } else groupBaseline = null
+            groupPivot = n.getWorldPosition(new Vector3()).toArray()
+          } else {
+            groupBaseline = null
+            groupPivot = null
+          }
+        } else {
+          groupBaseline = null
+          groupPivot = null
+        }
       },
       opts,
     )
@@ -908,20 +946,57 @@ export function SceneViewport(props: ViewportProps) {
             const step = key === 'rotation' ? Math.PI / 12 : 0.25
             delta = Math.round(delta / step) * step
           }
-          n[key][axis] = drag.transform[key][drag.axis] + delta
-          if (key === 'position' && groupBaseline && groupBaseline.size > 1) {
-            // Apply the primary entity's world delta to every other selected entity.
-            const nowW = worldOf(drag.id, n.position.toArray())
-            const beforeW = worldOf(drag.id, drag.transform.position)
-            const d3 = new Vector3(nowW.x - beforeW.x, nowW.y - beforeW.y, nowW.z - beforeW.z)
+          const groupActive = groupBaseline !== null && groupPivot !== null
+          if (drag.mode === 'rotate' && groupActive && groupBaseline && groupPivot) {
+            // Shared-pivot group rotate: rigid world-space rotation of every member around the
+            // primary entity's pivot; descendants follow through the hierarchy.
+            const parentQuat = n.parent ? n.parent.worldRotation() : null
+            const dir = gizmoAxisWorld(parentQuat, drag.axis as 0 | 1 | 2)
+            const r = quat.setAxisAngle(quat.create(), vec3.fromValues(dir[0], dir[1], dir[2]), delta)
             for (const [gid, base] of groupBaseline) {
-              if (gid === drag.id) continue
               const g = world.objects.get(gid)
               if (!g) continue
-              const bw = worldOf(gid, base.position)
-              const targetW = new Vector3(bw.x + d3.x, bw.y + d3.y, bw.z + d3.z)
-              const local = g.parent ? g.parent.worldToLocal(targetW) : targetW
+              const w = worldOf(gid, base.position)
+              const nw = rotatePointAroundPivot(w.toArray(), groupPivot, dir, delta)
+              const target = new Vector3(nw[0], nw[1], nw[2])
+              const local = g.parent ? g.parent.worldToLocal(target) : target
               g.position.set(local.x, local.y, local.z)
+              const eul = rotatedLocalEuler(base.rotation, g.parent ? g.parent.worldRotation() : null, r)
+              g.rotation.set(eul[0], eul[1], eul[2])
+            }
+          } else {
+            n[key][axis] = drag.transform[key][drag.axis] + delta
+            if (drag.mode === 'scale' && groupActive && groupBaseline && groupPivot) {
+              // Shared-pivot group scale: the primary's local scale ratio drives a world-axis
+              // factor applied to member positions (about the pivot) and local scales.
+              const baseS = drag.transform.scale[drag.axis]
+              const f: Vec3 = [1, 1, 1]
+              if (baseS) f[drag.axis] = n.scale[axis] / baseS
+              for (const [gid, base] of groupBaseline) {
+                const g = world.objects.get(gid)
+                if (!g) continue
+                const w = worldOf(gid, base.position)
+                const nw = scalePointAroundPivot(w.toArray(), groupPivot, f)
+                const target = new Vector3(nw[0], nw[1], nw[2])
+                const local = g.parent ? g.parent.worldToLocal(target) : target
+                g.position.set(local.x, local.y, local.z)
+                const ns = scaledLocalScale(base.scale, f)
+                g.scale.set(ns[0], ns[1], ns[2])
+              }
+            } else if (key === 'position' && groupBaseline) {
+              // Apply the primary entity's world delta to every other selected entity.
+              const nowW = worldOf(drag.id, n.position.toArray())
+              const beforeW = worldOf(drag.id, drag.transform.position)
+              const d3 = new Vector3(nowW.x - beforeW.x, nowW.y - beforeW.y, nowW.z - beforeW.z)
+              for (const [gid, base] of groupBaseline) {
+                if (gid === drag.id) continue
+                const g = world.objects.get(gid)
+                if (!g) continue
+                const bw = worldOf(gid, base.position)
+                const targetW = new Vector3(bw.x + d3.x, bw.y + d3.y, bw.z + d3.z)
+                const local = g.parent ? g.parent.worldToLocal(targetW) : targetW
+                g.position.set(local.x, local.y, local.z)
+              }
             }
           }
         }
@@ -971,21 +1046,26 @@ export function SceneViewport(props: ViewportProps) {
         marquee = null
         if (drag.id) {
           const n = world.objects.get(drag.id)
-          if (groupBaseline && groupBaseline.size > 1 && latest.current.onEntitiesTransform) {
+          if (groupBaseline && latest.current.onEntitiesTransform) {
+            // Single history entry for the whole group: commit every member's current local
+            // transform (and the primary, when the gizmo path drove it directly).
             const updates: { id: string; transform: Transform }[] = []
-            for (const [gid, base] of groupBaseline) {
+            const pushCurrent = (gid: string) => {
               const g = world.objects.get(gid)
               if (g)
                 updates.push({
                   id: gid,
                   transform: {
                     position: g.position.toArray(),
-                    rotation: base.rotation,
-                    scale: base.scale,
+                    rotation: g.rotation.toArray(),
+                    scale: g.scale.toArray(),
                   },
                 })
             }
+            for (const gid of groupBaseline.keys()) pushCurrent(gid)
+            if (!groupBaseline.has(drag.id)) pushCurrent(drag.id)
             groupBaseline = null
+            groupPivot = null
             if (updates.length) {
               latest.current.onEntitiesTransform(updates)
               drag = undefined
@@ -993,6 +1073,7 @@ export function SceneViewport(props: ViewportProps) {
             }
           }
           groupBaseline = null
+          groupPivot = null
           if (n)
             latest.current.onTransform(n.id, {
               position: n.position.toArray(),
@@ -1014,7 +1095,18 @@ export function SceneViewport(props: ViewportProps) {
         if (drag?.id && drag.transform) {
           const n = world.objects.get(drag.id)
           if (n) for (const k of ['position', 'scale', 'rotation'] as const) n[k].fromArray(drag.transform[k])
+          if (groupBaseline)
+            for (const [gid, base] of groupBaseline) {
+              const g = world.objects.get(gid)
+              if (g && gid !== drag.id) {
+                g.position.fromArray(base.position)
+                g.rotation.fromArray(base.rotation)
+                g.scale.fromArray(base.scale)
+              }
+            }
         }
+        groupBaseline = null
+        groupPivot = null
         drag = undefined
       },
       opts,
