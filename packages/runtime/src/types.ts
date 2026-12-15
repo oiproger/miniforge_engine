@@ -454,6 +454,12 @@ export interface GameAPI {
     setLowpass(handle: string, frequencyHz: number): void
     setPosition(handle: string, position: Vec3): void
     setBusVolume(bus: AudioBus, volume: number): void
+    /** Crossfade a global reverb wet mix (0..1) with the given fade seconds. */
+    setReverb(amount: number, fadeSeconds?: number): void
+    /** Start (or replace) the looped music/ambience bed with a fade-in. */
+    playMusic(assetId?: string, options?: { volume?: number; fadeTime?: number }): string
+    /** Fade the current music/ambience bed out and release it. */
+    stopMusic(fadeSeconds?: number): void
   }
   /** HUD screens, navigation stack, backdrop blur, and custom DOM widget mounting. */
   ui: {
