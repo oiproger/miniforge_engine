@@ -5,7 +5,7 @@ import type { PostProcessOptions, ProceduralSkyOptions, SkyboxFaces, RenderWorld
 import type { PlatformAdapter } from '../../platform-sdk/src'
 import type { Events, ScriptLifecycle } from './lifecycle'
 import type { Input } from './input'
-import type { LanDiscoveredGame, LanServerInfo, MultiplayerMode, NetChatMessage, NetConnectOptions, NetPeer, NetStats } from './net'
+import type { LanDiscoveredGame, LanServerInfo, LobbyRoomInfo, LobbyState, MultiplayerMode, NetChatMessage, NetConnectOptions, NetPeer, NetStats } from './net'
 import type { SteamLobby, SteamLobbyInvite, SteamLogEntry, SteamUserInfo } from './steam'
 import type { AudioBus, AudioPlayOptions } from './audio'
 import type { Tween } from './tween'
@@ -645,6 +645,20 @@ export interface NetAPI {
   onChat(handler: (msg: NetChatMessage) => void): () => void
   /** Host-authoritative prefab spawn with stable network ID, replicated to late joiners. */
   spawnNetworkPlayer(prefabId: string, ownerPeerId?: string, pos?: Vec3): string
+  /** Open the built-in Lobby / Server Browser widget (Create / Join / Ready / Start, v3.2). */
+  showLobby(): void
+  /** Current lobby roster and ready flags, or null while not connected to a lobby. */
+  lobbyState(): LobbyState | null
+  /** Toggle this player's Ready flag in the lobby (host rebroadcasts authoritative state). */
+  setLobbyReady(ready: boolean): void
+  /** Host-only: broadcast the start signal to every ready player. */
+  startLobbyGame(): boolean
+  /** Query public rooms from a relay server (or the configured one) for custom server browsers. */
+  listRooms(url?: string, timeoutMs?: number): Promise<LobbyRoomInfo[]>
+  /** Subscribe to authoritative lobby roster updates. */
+  onLobbyState(handler: (state: LobbyState) => void): () => void
+  /** Fires on every peer when the lobby host starts the match. */
+  onLobbyStart(handler: () => void): () => void
 }
 
 export interface SteamAPI {
