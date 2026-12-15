@@ -63,3 +63,25 @@ AOT-графы продолжают исполняться интерпрета�
 ## 5. LittleJS и Shader Studio
 
 Сеть и экспорт — f211d34. На этом этапе пройдена загрузка исходных пакетов Tauri для Linux, Windows и macOS через интерфейс. Настройки разрешения сцены и проекта теперь применяются совместно. Shader Studio использует общую нормализацию параметров с runtime. При перезагрузке мира удаляются устаревшие программы и текстура мягких частиц. Проверены typecheck, lint, 120 Vitest, production build, три демонстрационных архива и отдельный тест WebGL2 со считыванием пикселей. Учтено влияние тумана и освещения на яркость кадра. Проверены цвет материала после изменения uniform, отключение цвета, размер буфера и восстановление начального цвета при перезагрузке.
+
+## 6. Полный паритет Event Graph: интерпретатор ↔ AOT
+
+Блок AOT-паритета. Статический обход каталога (GRAPH_NODE_CATALOG + DB_GRAPH_NODES + UI_WIDGET_ACTIONS) выявил три класса проблем:
+
+1. Нативайзер содержал обработчики под черновыми именами (`world.setFog`, `ad.show`, `world.setMatColor` и ещё семь), которые никогда не существовали в каталоге. Соответствующие текущие узлы (`env.setFog`, `platform.ad`, `mat.setColor`, `mat.setEmissive`, `light.setIntensity`, `light.setFlashlight`, `fx.particleBurst`, `fx.decalSpawn`, `tween.moveTo`, `mat.getSurfaceAt`) всегда уходили в интерпретатор.
+2. Allowlist `aotNodeTypes` не включал ~88 типов, для которых обработчики в нативайзере уже были. Графы с ними зря отказывались от AOT.
+3. Ряд узлов каталога не имел обработчика ни в одной из сторон; интерпретатор молча пропускал неизвестные типы, не печатая ничего.
+
+Исправления:
+
+- `runtime/eventGraph.ts` экспортирует `migrateLegacyNodeTypes` и применяет её при создании жизненного цикла; нативайзер мигрирует граф перед компиляцией, включая перенос `kind` → `rewarded` для рекламного узла. Старые проекты снова работают в игре и при экспорте.
+- Нативайзер переписан по именам каталога; семантика каждого обработчика сведена к интерпретатору: пины `id`/`entity`, guard'ы `if (id)`, значения по умолчанию (`camera.shake` 0.4, `nav.moveAgent` 2.8), полный набор параметров `audio.play` (pitch/spatial/bus), `player.teleport` с `yawDelta`, мутация `array.set` на месте.
+- Асинхронные узлы (`save.saveSlot/loadSlot`, `net.connect/hostLan/discoverLan`, `steam.listLobbies/createLobby/joinLobby/leaveLobby/cloudSave/inviteFriends/relayStatus`, `platform.ad`) в AOT реализуют пины `completed`/`failed` и выходы `result`/`error` так же, как `complete()` в интерпретаторе.
+- `tween.moveTo` в AOT регистрирует `tweenCallback` и исполняет ветку `finished`.
+- Добавлены обработчики: `mat.set`, `entity.setParent`, `entity.setScale`, `anim.pause/resume/stop`, `net.setSyncedField`, `audio.setPosition/setSpeed/setLowpass`, `graphics.setPostProcess`, `ui.sendEvent`, `ui.patchWidget`, чистые `net.status`, `steam.pendingInvite`, `nav.findPath`, `scene.current`, `terrain.layerAt`, `input.pointer`.
+- GRAPH_RUNTIME_EVENTS (`animation.finished`, `nav.arrived`, `sequence.finished`, `scene.loaded`, `steam.lobbyInvite`) подписываются в AOT-модуле так же, как в интерпретаторе.
+- `flow.emitEvent` без подключённого payload испускает `undefined`, как интерпретатор.
+- Интерпретатор при неизвестном типе узла печатает предупреждение (один раз на тип) вместо тишины. `func.*` и `event.*` исключены как структурные.
+- Allowlist закрыт: единственный interpreter-only сценарий — графы с функциями (`func.*`, явный fallback с отчётом) и `entity.getWorldTransform` (нужен Vector3 из runtime).
+
+Проверки: `packages/exporter/src/aot-catalog-parity.test.ts` автоматически прогоняет каждый тип каталога (более 190 записей) через интерпретатор и скомпилированный AOT-модуль и сравнивает последовательности вызовов API: запуск, события (включая netRpc/peerJoin/netChat/Steam-инвайт), ввод (pressed/released), асинхронные завершения, tween-пин `finished`, повторные запуски для flipFlop/gate/doOnce, миграцию легаси-имён. Пройдены typecheck, lint, 126 Vitest (+6 новых), 16 сетевых, 5 синхронизационных, 7 примеров, export:demo (web/yandex/poki) и 11 из 12 применимых e2e-сценариев на экспортированной сборке. Production build и один e2e-сценарий (`first-person`) не выполняются в текущей песочнице из-за ОЗУ/версии headless Chromium — воспроизведено на базовом коммите без правок, ограничения описаны в KNOWN_LIMITATIONS.md.
