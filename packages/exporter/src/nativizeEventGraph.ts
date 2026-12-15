@@ -1,7 +1,9 @@
+import { migrateLegacyNodeTypes } from '../../runtime/src/eventGraph'
 import {
   parseEventGraph,
   UI_WIDGET_ACTIONS,
   DB_GRAPH_NODES,
+  GRAPH_RUNTIME_EVENTS,
   parseDbJson,
   type EventGraphData,
   type GraphEdge,
@@ -101,8 +103,11 @@ function genPureOutput(ctx: ScopeCtx, node: GraphNode, pinId: string, depth: num
       if (op === 'XOR') return `(${a} !== ${b})`
       return `(${a} && ${b})`
     }
-    case 'logic.select':
-      return `(Boolean(${g('cond', false)}) ? ${g('a', '')} : ${g('b', '')})`
+    case 'logic.select': {
+      const hasA = ctx.edges.some((e) => e.toNode === node.id && e.toPin === 'a') || (node.inputs && node.inputs.a !== undefined)
+      const hasB = ctx.edges.some((e) => e.toNode === node.id && e.toPin === 'b') || (node.inputs && node.inputs.b !== undefined)
+      return `(Boolean(${g('cond', true)}) ? ${hasA ? g('a') : 'undefined'} : ${hasB ? g('b') : 'undefined'})`
+    }
     case 'str.concat':
       return `(String(${g('a', '')}) + String(${g('b', '')}))`
     case 'vec3.make':
@@ -117,11 +122,15 @@ function genPureOutput(ctx: ScopeCtx, node: GraphNode, pinId: string, depth: num
       const a = `_v3(${g('a', [0, 0, 0])})`, b = `_v3(${g('b', [0, 0, 0])})`, op = String(node.config?.op ?? 'add')
       if (pinId === 'distance') return `Math.hypot(${a}[0]-${b}[0], ${a}[1]-${b}[1], ${a}[2]-${b}[2])`
       if (op === 'sub') return `[${a}[0]-${b}[0], ${a}[1]-${b}[1], ${a}[2]-${b}[2]]`
-      if (op === 'scale') return `[${a}[0]*${b}[0], ${a}[1]*${b}[1], ${a}[2]*${b}[2]]`
+      if (op === 'scale') return `((s) => [${a}[0]*s, ${a}[1]*s, ${a}[2]*s])(Number(${g('scalar', 1)}) || 0)`
+      if (op === 'normalize') return `((v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l] })(${a})`
       return `[${a}[0]+${b}[0], ${a}[1]+${b}[1], ${a}[2]+${b}[2]]`
     }
     case 'entity.self':
-      return pinId === 'name' ? `api.entity.name` : `api.entity.id`
+      if (pinId === 'name') return 'api.entity.name'
+      if (pinId === 'time') return 'api.time'
+      if (pinId === 'position') return '((p) => p ? [p.x, p.y, p.z] : [0,0,0])(api.object?.position)'
+      return 'api.entity.id'
     case 'entity.findByTag': {
       const list = `api.findByTag(String(${g('tag', '')}))`
       if (pinId === 'entities') return list
@@ -176,7 +185,7 @@ function genPureOutput(ctx: ScopeCtx, node: GraphNode, pinId: string, depth: num
     case 'entity.getPos':
       return `((o) => o ? [o.position.x, o.position.y, o.position.z] : [0,0,0])(api.find(${eid('id')}))`
     case 'input.pressed':
-      return `api.input.pressed(String(${g('action', 'Interact')}))`
+      return `api.input.pressed(String(${g('action', 'Jump')}))`
     case 'input.move': {
       if (pinId === 'x') return 'api.input.move[0]'
       if (pinId === 'z') return 'api.input.move[1]'
@@ -203,8 +212,41 @@ function genPureOutput(ctx: ScopeCtx, node: GraphNode, pinId: string, depth: num
       return `(api.animation.getBonePosition(${eid('id')}, String(${g('bone', '')})) || [0,0,0])`
     case 'nav.isMoving':
       return `api.nav.isAgentMoving(${eid('id')})`
-    case 'world.surfaceAt':
-      return `(api.terrain.getSurfaceMaterialAt(Number(${g('x', 0)}) || 0, Number(${g('z', 0)}) || 0) || '')`
+    case 'mat.getSurfaceAt': {
+      const s = `api.materials.getSurfaceAt(_v3(${g('position', [0, 1, 0])}), [0, -1, 0], Number(${g('maxDist', 3)}) || 3)`
+      if (pinId === 'isTerrain') return `Boolean((${s})?.isTerrain)`
+      if (pinId === 'materialName') return `((${s})?.materialName ?? '')`
+      if (pinId === 'entityId') return `((${s})?.entityId ?? '')`
+      return `((${s})?.layerIndex ?? -1)`
+    }
+    case 'net.getSyncedField':
+      return `api.net.getSyncedField(_eid(${g('id', '')}), String(${g('path', '')}))`
+    case 'net.status': {
+      if (pinId === 'connected') return `Boolean(api.net.isConnected())`
+      if (pinId === 'peers') return `api.net.getPeers()`
+      if (pinId === 'room') return `(api.net.room?.() ?? '')`
+      return `(api.net.getLastError?.() ?? '')`
+    }
+    case 'steam.pendingInvite': {
+      const invite = `(api.steam.getPendingInvite?.() ?? null)`
+      if (pinId === 'pending') return `Boolean(${invite})`
+      if (pinId === 'friendId') return `((${invite})?.friendId ?? '')`
+      return `((${invite})?.lobbyId ?? '')`
+    }
+    case 'nav.findPath':
+      return `api.nav.findPath(_v3(${g('start', [0, 0, 0])}), _v3(${g('goal', [0, 0, 0])}), { zoneId: String(${g('zone', '')}) || undefined })`
+    case 'scene.current':
+      return `(api.scene.current?.() ?? '')`
+    case 'terrain.layerAt': {
+      const layer = `api.terrain.getLayerAt(_v3(${g('position', [0, 0, 0])})[0], _v3(${g('position', [0, 0, 0])})[2])`
+      if (pinId === 'found') return `Boolean(${layer})`
+      if (pinId === 'height') return `((${layer})?.height ?? 0)`
+      if (pinId === 'layerIndex') return `((${layer})?.layerIndex ?? -1)`
+      if (pinId === 'materialId') return `((${layer})?.materialId ?? '')`
+      return `((${layer})?.weights ?? [])`
+    }
+    case 'input.pointer':
+      return `((p: any) => p ? p[${lit(pinId)}] : undefined)(api.input.pointer())`
     case 'array.make':
       return `_parseArr(${g('itemsJson', '[]')})`
     case 'array.get':
@@ -246,7 +288,7 @@ function genPureOutput(ctx: ScopeCtx, node: GraphNode, pinId: string, depth: num
     case 'db.has':
       return `api.db.has(String(${g('db', '')}), String(${g('row', '')}), ${g('path', '')})`
     case 'quest.getStatus':
-      return `api.dialogue.getQuestStatus(String(${g('questId', '')}))`
+      return `((q) => q ? api.dialogue.getQuestStatus(q) : 'inactive')(String(${g('questId', '')}))`
     case 'camera.screenToRay':
       return `api.camera.screenToRay(Number(${g('x', 0)}) || 0, Number(${g('y', 0)}) || 0)[${lit(pinId)}]`
     case 'camera.worldToScreen': {
@@ -282,11 +324,23 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
     ctx.outVars.set(node.id + ':' + p, name)
     return name
   }
+  // Mirror of the interpreter complete(): continue the exec wire immediately and
+  // run the completed/failed branches once the promise settles.
+  const complete = (promiseExpr: string, isSuccess?: string) => {
+    const outR = v('result'), outE = v('error')
+    const check = isSuccess ?? '((r: any) => Boolean(r))'
+    return `${indent}{ const _res = ${promiseExpr}; void Promise.resolve(_res).then((res: any) => { if (_dead) return; ${outR} = res; ${outE} = ''; if ((${check})(res)) {
+${next('completed', indent + '  ')}${indent}  } else {
+${next('failed', indent + '  ')}${indent}  }
+${indent}  }, (err: any) => { if (_dead) return; ${outR} = undefined; ${outE} = String(err);
+${next('failed', indent + '  ')}${indent}  }); }
+` + next()
+  }
 
   const widgetAction = UI_WIDGET_ACTIONS.find((action) => action.type === node.type)
   if (widgetAction) {
     const fields = widgetAction.fields.map(({ id, defaultValue }) => `${id}: Number(${g(id, defaultValue)})`)
-    return `${indent}api.ui.updateWidget(String(${g('id', '')}), { ${fields.join(', ')} });\n` + next()
+    return `${indent}{ const _wid = String(${g('id', '')}); if (_wid) api.ui.updateWidget(_wid, { ${fields.join(', ')} }); }\n` + next()
   }
   switch (node.type) {
     case 'flow.branch':
@@ -325,8 +379,12 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
       if (inPin === 'toggle') return `${indent}_gate.set(${key}, !(_gate.get(${key}) ?? true));\n`
       return `${indent}if (_gate.get(${key}) ?? true) {\n${next('exec', indent + '  ')}${indent}}\n`
     }
-    case 'flow.emitEvent':
-      return `${indent}api.events.emit(String(${g('eventName', '')}), ${g('payload', null)});\n` + next()
+    case 'flow.emitEvent': {
+      // The interpreter emits undefined when payload is neither wired nor set.
+      const hasPayload = ctx.edges.some((e) => e.toNode === node.id && e.toPin === 'payload') ||
+        (node.inputs && node.inputs.payload !== undefined)
+      return `${indent}api.events.emit(String(${g('eventName', '')}), ${hasPayload ? g('payload', null) : 'undefined'});\n` + next()
+    }
     case 'flow.print':
       return `${indent}_print(${g('value', '')});\n` + next()
     case 'enum.switch': {
@@ -335,7 +393,7 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
       let code = `${indent}{ const ${sv} = String(${g('value', '')});\n`
       for (let i = 0; i < count; i++) {
         const kw = i === 0 ? 'if' : 'else if'
-        code += `${indent}  ${kw} (${sv} === String(${g('case' + i, 'State_' + i)})) {\n${next('out' + i, indent + '    ')}${indent}  }\n`
+        code += `${indent}  ${kw} (${sv} === String(${g('case' + i, '')})) {\n${next('out' + i, indent + '    ')}${indent}  }\n`
       }
       code += `${indent}  else {\n${next('default', indent + '    ')}${indent}  }\n${indent}}\n`
       return code
@@ -343,7 +401,8 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
     case 'var.set': {
       const varId = String(node.config?.varId || node.inputs?.varId || '')
       const out = v('value')
-      return `${indent}${out} = _writeVar(${lit(varId)}, ${g('value', null)});\n` + next()
+      const hasValue = ctx.edges.some((e) => e.toNode === node.id && e.toPin === 'value') || (node.inputs && node.inputs.value !== undefined)
+      return `${indent}${out} = _writeVar(${lit(varId)}, ${hasValue ? g('value', null) : 'undefined'});\n` + next()
     }
     case 'vars.set':
       return `${indent}api.vars[String(${g('key', '')})] = ${g('value', 0)};\n` + next()
@@ -362,16 +421,18 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
     case 'entity.destroy':
       return `${indent}api.destroy(${eid('id')});\n` + next()
     case 'scene.load':
-      return `${indent}api.scene.load(String(${g('sceneId', '')}));\n` + next()
+      return `${indent}{ const _sid = String(${g('sceneId', '')}); if (_sid) api.scene.load(_sid); }\n` + next()
     case 'entity.addTag':
       return `${indent}api.addTag(${eid()}, String(${g('tag', '')}));\n` + next()
     case 'entity.removeTag':
       return `${indent}api.removeTag(${eid()}, String(${g('tag', '')}));\n` + next()
-    case 'entity.setComponentProp':
-      return `${indent}{ const _id = ${eid()}, _ct = String(${g('componentType', '')}), _pr = String(${g('property', '')}), _vl = ${g('value', '')}; const _c = api.getComponent(_id, _ct); if (_c && _pr) { _c[_pr] = _vl; if (_ct === 'light' && _pr === 'intensity') api.lights.setIntensity(_id, Number(_vl) || 0); } }\n` + next()
+    case 'entity.setComponentProp': {
+      const out = v('updated')
+      return `${indent}const ${out} = api.setComponentProperty(_eid(${g('entity', '')}), String(${g('componentType', '')}), String(${g('property', '')}), ${g('value', '')});\n` + next()
+    }
     case 'array.set': {
       const out = v('array')
-      return `${indent}const ${out} = ((a, i, x) => { const r = Array.isArray(a) ? a : []; const k = Math.floor(Number(i)||0); if (k >= 0) r[k] = x; return r; })(${g('array', [])}, ${g('index', 0)}, ${g('value', '')});\n` + next()
+      return `${indent}const ${out} = ((a: any) => Array.isArray(a) ? a : [])(${g('array', [])}); const _ai = Math.floor(Number(${g('index', 0)}) || 0); if (_ai >= 0) ${out}[_ai] = ${g('value', '')};\n` + next()
     }
     case 'array.push': {
       const out = v('array'), len = v('length')
@@ -394,51 +455,51 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
       return `${indent}const ${out} = ((o) => o && typeof o === 'object' ? o : {})(${g('object', {})}); ${out}[String(${g('field', '')})] = ${g('value', '')};\n` + next()
     }
     case 'player.teleport':
-      return `${indent}api.player.teleport(_v3(${g('position', [0, 1, 0])}));\n` + next()
+      return `${indent}api.player.teleport(_v3(${g('position', [0, 2, 0])}), Number(${g('yawDelta', 0)}) || 0);\n` + next()
     case 'player.setSpeed':
       return `${indent}api.player.setSpeed(Number(${g('speed', 5)}) || 5);\n` + next()
     case 'camera.shake':
-      return `${indent}api.camera.shake(Number(${g('intensity', 0.35)}) || 0.35, Number(${g('duration', 0.25)}) || 0.25);\n` + next()
+      return `${indent}api.camera.shake(Number(${g('intensity', 0.35)}) || 0.35, Number(${g('duration', 0.4)}) || 0.4);\n` + next()
     case 'camera.lookAt':
       return `${indent}api.camera.lookAt(_v3(${g('target', [0, 0, 0])}));\n` + next()
     case 'physics.impulse':
-      return `${indent}api.physics.applyImpulse(${eid()}, _v3(${g('impulse', [0, 5, 0])}));\n` + next()
+      return `${indent}api.physics.applyImpulse(_eid(${g('id', '')}), _v3(${g('impulse', [0, 5, 0])}));\n` + next()
     case 'physics.setVelocity':
-      return `${indent}api.physics.setVelocity(${eid()}, _v3(${g('velocity', [0, 0, 0])}));\n` + next()
+      return `${indent}api.physics.setVelocity(_eid(${g('id', '')}), _v3(${g('velocity', [0, 0, 0])}));\n` + next()
     case 'anim.play':
-      return `${indent}api.animation.play(${eid()}, String(${g('clip', '')}), Boolean(${g('loop', true)}), Number(${g('speed', 1)}) || 1);\n` + next()
+      return `${indent}api.animation.play(_eid(${g('id', '')}), String(${g('clip', '')}), Boolean(${g('loop', true)}), Number(${g('speed', 1)}) || 1);\n` + next()
     case 'anim.crossfade':
-      return `${indent}api.animation.crossfade(${eid()}, String(${g('clip', '')}), Number(${g('duration', 0.25)}) || 0.25, Boolean(${g('loop', true)}), Number(${g('speed', 1)}) || 1);\n` + next()
+      return `${indent}api.animation.crossfade(_eid(${g('id', '')}), String(${g('clip', '')}), Number(${g('duration', 0.25)}) || 0.25, Boolean(${g('loop', true)}));\n` + next()
     case 'nav.moveAgent':
-      return `${indent}api.nav.moveAgent(${eid()}, _v3(${g('goal', [0, 0, 0])}), { speed: Number(${g('speed', 3.2)}) || 3.2 });\n` + next()
+      return `${indent}api.nav.moveAgent(_eid(${g('id', '')}), _v3(${g('goal', [0, 0, 0])}), { speed: Number(${g('speed', 2.8)}) || 2.8, walkClip: String(${g('walkClip', '')}) || undefined, idleClip: String(${g('idleClip', '')}) || undefined });\n` + next()
     case 'nav.stopAgent':
-      return `${indent}api.nav.stopAgent(${eid()});\n` + next()
-    case 'world.setMatColor':
-      return `${indent}api.materials.setColor(String(${g('materialId', '')}), String(${g('color', '#ffffff')}));\n` + next()
-    case 'world.setMatEmissive':
-      return `${indent}api.materials.setEmissive(String(${g('materialId', '')}), String(${g('color', '#ffaa00')}), Number(${g('intensity', 1)}) || 0);\n` + next()
-    case 'world.setLightIntensity':
-      return `${indent}api.lights.setIntensity(${eid()}, Number(${g('intensity', 1)}) || 0);\n` + next()
-    case 'world.setFlashlight':
-      return `${indent}api.lights.setFlashlight(Boolean(${g('enabled', true)}));\n` + next()
-    case 'world.setFog':
-      return `${indent}api.environment.setFog(Number(${g('start', 10)}) || 0, Number(${g('end', 45)}) || 45, String(${g('color', '#1a2230')}));\n` + next()
-    case 'world.burstParticles':
-      return `${indent}api.particles.burst(${eid()}, Number(${g('count', 20)}) || 20);\n` + next()
-    case 'world.spawnDecal':
-      return `${indent}api.decals.spawn({ position: _v3(${g('position', [0, 0.02, 0])}), size: Number(${g('size', 1)}) || 1, color: String(${g('color', '#222222')}) });\n` + next()
-    case 'world.tweenMove':
-      return `${indent}{ const _o = api.find(${eid()}); const _to = _v3(${g('to', [0, 2, 0])}); if (_o) api.createTween().to(_o.position, { x: _to[0], y: _to[1], z: _to[2] }, Number(${g('duration', 0.6)}) || 0.6); }\n` + next()
+      return `${indent}api.nav.stopAgent(_eid(${g('id', '')}));\n` + next()
+    case 'mat.setColor':
+      return `${indent}api.materials.setColor(_eid(${g('id', '')}), String(${g('color', '#ffffff')}), Number(${g('opacity', 1)}));\n` + next()
+    case 'mat.setEmissive':
+      return `${indent}api.materials.setEmissive(_eid(${g('id', '')}), String(${g('color', '#ffffff')}), Number(${g('intensity', 1)}));\n` + next()
+    case 'light.setIntensity':
+      return `${indent}api.lights.setIntensity(_eid(${g('id', '')}), Number(${g('intensity', 2)}) || 0);\n` + next()
+    case 'light.setFlashlight':
+      return `${indent}api.lights.setFlashlight({ enabled: Boolean(${g('enabled', true)}), intensity: Number(${g('intensity', 3)}) || 3, range: Number(${g('range', 20)}) || 20 });\n` + next()
+    case 'env.setFog':
+      return `${indent}api.environment.setFog(Number(${g('density', 0.02)}) || 0, String(${g('color', '#9ab2c4')}));\n` + next()
+    case 'fx.particleBurst':
+      return `${indent}api.particles.burst(_eid(${g('id', '')}), Number(${g('count', 24)}) || 24);\n` + next()
+    case 'fx.decalSpawn':
+      return `${indent}api.decals.spawn({ position: _v3(${g('position', [0, 0.02, 0])}), color: String(${g('color', '#222222')}), lifetime: Number(${g('lifetime', 15)}) || 15 });\n` + next()
+    case 'tween.moveTo':
+      return `${indent}{ const _o = api.find(_eid(${g('id', '')})); const _to = _v3(${g('target', [0, 2, 0])}); if (_o) { const _d = Math.max(0.01, Number(${g('duration', 0.6)}) || 0.6); const _tw = api.createTween(); _tw.tweenProperty(_o.position, 'x', _to[0], _d).setTrans('sine').setEase('inOut'); _tw.parallel().tweenProperty(_o.position, 'y', _to[1], _d).setTrans('sine').setEase('inOut'); _tw.parallel().tweenProperty(_o.position, 'z', _to[2], _d).setTrans('sine').setEase('inOut'); _tw.tweenCallback(() => { if (_dead) return;\n${next('finished', indent + '  ')}${indent} }); } }\n` + next()
     case 'audio.play': {
       const out = v('handle')
-      return `${indent}const ${out} = api.audio.play(String(${g('assetId', '')}), { volume: Number(${g('volume', 1)}) || 1, loop: Boolean(${g('loop', false)}) });\n` + next()
+      return `${indent}const ${out} = api.audio.play(String(${g('assetId', '')}), { volume: Number(${g('volume', 1)}) || 1, pitch: Number(${g('pitch', 1)}) || 1, loop: Boolean(${g('loop', false)}), position: Boolean(${g('spatial', false)}) ? _v3(${g('position')}) : undefined, bus: ${g('bus', 'sfx')} });\n` + next()
     }
     case 'ui.bindValue':
       return `${indent}api.ui.bindValue(String(${g('id', '')}), String(${g('variable', 'health')}));\n` + next()
     case 'ui.setColors':
       return `${indent}api.ui.setColors(String(${g('id', '')}), String(${g('color', '#ffffff')}), String(${g('background', 'transparent')}));\n` + next()
     case 'ui.open':
-      return `${indent}api.ui.open(String(${g('screenId', '')}));\n` + next()
+      return `${indent}{ const _sid = String(${g('screenId', '')}); if (_sid) api.ui.open(_sid); }\n` + next()
     case 'ui.close':
       return `${indent}api.ui.close();\n` + next()
     case 'ui.back':
@@ -446,35 +507,35 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
     case 'ui.mount':
       return `${indent}api.ui.mount(String(${g('id', 'hud_custom')}), String(${g('html', '')}), String(${g('css', '')}) || undefined);\n` + next()
     case 'ui.unmount':
-      return `${indent}api.ui.unmount(String(${g('id', '')}));\n` + next()
+      return `${indent}{ const _id = String(${g('id', '')}); if (_id) api.ui.unmount(_id); }\n` + next()
     case 'ui.setHtml':
-      return `${indent}api.ui.setHtml(String(${g('id', '')}), String(${g('html', '')}));\n` + next()
+      return `${indent}{ const _id = String(${g('id', '')}); if (_id) api.ui.setHtml(_id, String(${g('html', '')})); }\n` + next()
     case 'ui.setBlur':
-      return `${indent}api.ui.setBlur(String(${g('id', '')}), Number(${g('blurPx', 0)}) || 0);\n` + next()
+      return `${indent}{ const _id = String(${g('id', '')}); if (_id) api.ui.setBlur(_id, Number(${g('blurPx', 0)}) || 0); }\n` + next()
     case 'ui.createScreen': {
       const out = v('screenId')
-      return `${indent}const ${out} = api.ui.createScreen(String(${g('id', '')}), { name: String(${g('name', 'Custom Screen')}), background: String(${g('background', '')}) || undefined, modal: Boolean(${g('modal', false)}), open: Boolean(${g('openNow', true)}) });\n` + next()
+      return `${indent}const ${out} = api.ui.createScreen(String(${g('id', '')}), { name: String(((nm) => nm === null ? (String(${g('id', '')}) || 'Custom Screen') : nm)(${g('name', null)})), background: String(${g('background', '')}) || undefined, modal: Boolean(${g('modal', false)}), open: Boolean(${g('openNow', true)}) });\n` + next()
     }
     case 'ui.removeScreen':
-      return `${indent}api.ui.removeScreen(String(${g('screenId', '')}));\n` + next()
+      return `${indent}{ const _sid = String(${g('screenId', '')}); if (_sid) api.ui.removeScreen(_sid); }\n` + next()
     case 'ui.createWidget': {
       const out = v('widgetId')
-      return `${indent}const ${out} = api.ui.createWidget({ id: String(${g('id', '')}) || undefined, screen: String(${g('screenId', '')}) || undefined, type: String(${g('widgetType', 'label')}), text: String(${g('text', '')}), x: Number(${g('x', 24)}) || 0, y: Number(${g('y', 24)}) || 0, anchor: String(${g('anchor', 'top-left')}), action: String(${g('action', 'event')}), target: String(${g('target', '')}) || undefined, color: String(${g('color', '#ffffff')}) || undefined });\n` + next()
+      return `${indent}const ${out} = api.ui.createWidget({ parentId: String(${g('parentId', '')}) || undefined, asset: String(${g('asset', '')}) || undefined, event: String(${g('event', '')}) || undefined, id: String(${g('id', '')}) || undefined, screen: String(${g('screenId', '')}) || undefined, type: String(${g('widgetType', 'label')}) || 'label', text: String(${g('text', '')}), x: Number(${g('x', 24)}) || 0, y: Number(${g('y', 24)}) || 0, anchor: String(${g('anchor', 'top-left')}) || 'top-left', action: String(${g('action', 'event')}) || 'event', target: String(${g('target', '')}) || undefined, color: String(${g('color', '#ffffff')}) || undefined });\n` + next()
     }
     case 'ui.updateWidget':
-      return `${indent}api.ui.updateWidget(String(${g('id', '')}), { ...((value) => value === '' ? {} : { text: value })(String(${g('text', '')})), ...((value) => value === '' || value === undefined ? {} : { value: Number(value) })(${g('value', 100)}), ...((value) => value === '' ? {} : { color: value })(String(${g('color', '')})), visible: Boolean(${g('visible', true)}) });\n` + next()
+      return `${indent}{ const _id = String(${g('id', '')}); if (_id) api.ui.updateWidget(_id, { ...((value) => value === '' ? {} : { text: value })(String(${g('text', '')})), ...((value) => value === '' || value === undefined ? {} : { value: Number(value) })(${g('value', 100)}), ...((value) => value === '' ? {} : { color: value })(String(${g('color', '')})), visible: Boolean(${g('visible', true)}) }); }\n` + next()
     case 'ui.removeWidget':
-      return `${indent}api.ui.removeWidget(String(${g('id', '')}));\n` + next()
+      return `${indent}{ const _id = String(${g('id', '')}); if (_id) api.ui.removeWidget(_id); }\n` + next()
     case 'ui.setText':
-      return `${indent}api.ui.setText(String(${g('id', '')}), String(${g('text', '')}));\n` + next()
+      return `${indent}{ const _id = String(${g('id', '')}); if (_id) api.ui.setText(_id, String(${g('text', '')})); }\n` + next()
     case 'ui.setVisible':
-      return `${indent}api.ui.setVisible(String(${g('id', '')}), Boolean(${g('visible', true)}));\n` + next()
+      return `${indent}{ const _id = String(${g('id', '')}); if (_id) api.ui.setVisible(_id, Boolean(${g('visible', true)})); }\n` + next()
     case 'audio.stop':
-      return `${indent}api.audio.stop(String(${g('handle', '')}));\n` + next()
+      return `${indent}{ const _h = String(${g('handle', '')}); if (_h) api.audio.stop(_h); }\n` + next()
     case 'audio.stopAll':
       return `${indent}api.audio.stopAll();\n` + next()
     case 'audio.setVolume':
-      return `${indent}api.audio.setVolume(String(${g('handle', '')}), Number(${g('volume', 1)}) || 0, Number(${g('fade', 0)}) || 0);\n` + next()
+      return `${indent}{ const _h = String(${g('handle', '')}); if (_h) api.audio.setVolume(_h, Number(${g('volume', 1)}) || 0, Number(${g('fade', 0)}) || 0); }\n` + next()
     case 'audio.setBusVolume':
       return `${indent}api.audio.setBusVolume(String(${g('bus', 'master')}), Number(${g('volume', 1)}) || 0);\n` + next()
     case 'dialogue.start':
@@ -502,39 +563,52 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
     case 'db.reset':
       return `${indent}${v('ok')} = api.db.reset(String(${g('db', '')}));\n` + next()
     case 'quest.setStatus':
-      return `${indent}api.dialogue.setQuestStatus(String(${g('questId', '')}), String(${g('status', 'active')}));\n` + next()
+      return `${indent}{ const _qid = String(${g('questId', '')}).trim(); if (_qid) api.dialogue.setQuestStatus(_qid, String(${g('status', 'active')}) || 'active'); }\n` + next()
     case 'sequencer.play':
-      return `${indent}api.sequencer.play(String(${g('assetId', '')}));\n` + next()
+      return `${indent}{ const _aid = String(${g('assetId', '')}); if (_aid) api.sequencer.play(_aid); }\n` + next()
     case 'sequencer.stop':
-      return `${indent}api.sequencer.stop(String(${g('assetId', '')}));\n` + next()
+      return `${indent}{ const _aid = String(${g('assetId', '')}); if (_aid) api.sequencer.stop(_aid); }\n` + next()
     case 'fx.particlePlay':
-      return `${indent}api.particles.play(${eid()});\n` + next()
+      return `${indent}{ const _id = _eid(${g('id', '')}); if (_id) api.particles.play(_id); }\n` + next()
     case 'fx.particleStop':
-      return `${indent}api.particles.stop(${eid()});\n` + next()
+      return `${indent}{ const _id = _eid(${g('id', '')}); if (_id) api.particles.stop(_id); }\n` + next()
     case 'steam.unlockAchievement':
-      return `${indent}void api.steam.unlockAchievement(String(${g('id', '')}));\n` + next()
+      return `${indent}{ const _ach = String(${g('id', '')}).trim(); if (_ach) void api.steam.unlockAchievement(_ach); }\n` + next()
     case 'steam.setRichPresence':
-      return `${indent}void api.steam.setRichPresence(String(${g('key', 'status')}), String(${g('value', '')}));\n` + next()
+      return `${indent}{ const _k = String(${g('key', 'status')}).trim(); if (_k) void api.steam.setRichPresence(_k, String(${g('value', '')})); }\n` + next()
+    case 'steam.listLobbies':
+      return complete(`api.steam.init().then((user: any) => { if (!user.steamId) throw new Error('Steam unavailable'); return api.steam.listLobbies() })`, '((r: any) => Array.isArray(r))')
+    case 'steam.inviteFriends':
+      return complete(`api.steam.inviteFriends()`)
+    case 'steam.relayStatus':
+      return complete(`api.steam.relayStatus()`)
     case 'steam.createLobby':
-      return `${indent}void api.steam.createLobby({ name: String(${g('name', 'My Lobby')}), maxMembers: Number(${g('maxMembers', 4)}) || 4 }).then(() => api.net.connect({ mode: "steam-p2p", room: String(${g('name', 'My Lobby')}) }));\n` + next()
+      return complete(`api.steam.createLobby({ name: String(${g('name', 'My Lobby')}).trim(), maxMembers: Number(${g('maxMembers', 4)}) || 4 }).then(async (lobby: any) => await api.net.connect({ mode: 'steam-p2p', room: lobby.id }) ? lobby : null)`)
     case 'steam.joinLobby':
-      return `${indent}void api.steam.joinLobby(String(${g('lobbyId', '')})).then(() => api.net.connect({ mode: "steam-p2p", room: String(${g('lobbyId', '')}) }));\n` + next()
+      return complete(`(String(${g('lobbyId', '')}).trim() ? api.steam.joinLobby(String(${g('lobbyId', '')}).trim()).then(async (lobby: any) => lobby && await api.net.connect({ mode: 'steam-p2p', room: lobby.id }) ? lobby : null) : Promise.reject(new Error('Missing Steam lobby ID')))`)
     case 'steam.leaveLobby':
-      return `${indent}void api.steam.leaveLobby(); api.net.disconnect();\n` + next()
+      return `${indent}api.net.disconnect();\n` + complete(`api.steam.leaveLobby().then(() => true)`)
     case 'steam.cloudSave':
-      return `${indent}void api.steam.cloudWrite(String(${g('filename', 'save.json')}), String(${g('data', '{}')}));\n` + next()
+      return complete(`(String(${g('filename', 'save.json')}).trim() ? api.steam.cloudWrite(String(${g('filename', 'save.json')}).trim(), String(${g('data', '{}')})) : Promise.reject(new Error('Missing Steam Cloud filename')))`)
     case 'net.hostLan':
-      return `${indent}void api.net.hostLan({ room: String(${g('room', 'lobby-1')}), port: Number(${g('port', 8765)}) || 8765 });\n` + next()
+      return complete(`api.net.hostLan({ room: String(${g('room', 'lobby-1')}), port: Number(${g('port', 8765)}) || 8765 })`)
     case 'net.sendChat':
       return `${indent}api.net.sendChat(String(${g('text', '')}));\n` + next()
     case 'net.setEntityVar':
-      return `${indent}api.net.setEntityVar(${eid()}, String(${g('key', 'hp')}), ${g('value', 0)});\n` + next()
+      return `${indent}{ const _id = _eid(${g('id', '')}); const _key = String(${g('key', 'hp')}).trim(); if (_id && _key) api.net.setEntityVar(_id, _key, ${g('value', 0)}); }\n` + next()
     case 'net.sendRpc':
-      return `${indent}api.net.rpc(String(${g('name', '')}), ${g('payload', null)}, String(${g('target', 'all')}) || "all");\n` + next()
+      return `${indent}{ const _rpc = String(${g('name', '')}).trim(); if (_rpc) api.net.rpc(_rpc, ${g('payload', null)}, String(${g('target', 'all')}).trim() || 'all'); }\n` + next()
     case 'net.connect':
-      return `${indent}void api.net.connect({ room: String(${g('room', 'lobby-1')}), url: String(${g('url', '')}) || "local" });\n` + next()
+      return complete(`api.net.connect({ mode: (${g('mode')}) || undefined, room: String(${g('room', 'lobby-1')}).trim() || 'lobby-1', url: String(${g('url', '')}).trim() || 'local' })`)
     case 'net.disconnect':
       return `${indent}api.net.disconnect();\n` + next()
+    case 'net.setSyncedField': {
+      const out = v('updated')
+      const hasValue = ctx.edges.some((e) => e.toNode === node.id && e.toPin === 'value') || (node.inputs && node.inputs.value !== undefined)
+      return `${indent}const ${out} = api.net.setSyncedField(_eid(${g('id', '')}), String(${g('path', '')}), ${hasValue ? g('value') : 'undefined'});\n` + next()
+    }
+    case 'net.discoverLan':
+      return complete(`api.net.discoverLan()`, '((r: any) => Array.isArray(r))')
     case 'anim.setParam':
       return `${indent}{ const name = String(${g('name', 'speed')}).trim(); if (name) api.animation.setParam(${eid('id')}, name, ${g('value', 0)}); }\n` + next()
     case 'anim.setTrigger':
@@ -542,25 +616,56 @@ function genExecNode(ctx: ScopeCtx, node: GraphNode, inPin: string, indent: stri
     case 'anim.playState':
       return `${indent}{ const state = String(${g('state', 'Idle')}).trim(); if (state) api.animation.playState(${eid('id')}, state, Number(${g('blendTime', 0.2)}) || 0); }\n` + next()
     case 'fx.setShader':
-      return `${indent}api.materials.setShader(${eid('id')}, String(${g('shader', '')}).trim() || null);\n` + next()
+      return `${indent}{ const _id = _eid(${g('id', '')}); if (_id) api.materials.setShader(_id, String(${g('shader', '')}).trim() || null); }\n` + next()
     case 'fx.setShaderUniform':
       return `${indent}{ const _t = String(${g('target', 'self')}).trim(); const name = String(${g('name', 'u_speed')}).trim(); if (name) api.materials.setShaderUniform(_eid(_t), name, ${g('value', 1.0)}); }\n` + next()
     case 'fx.setShaderColor':
       return `${indent}{ const _t = String(${g('target', 'self')}).trim(); const name = String(${g('name', 'u_color')}).trim(); if (name) api.materials.setShaderUniform(_eid(_t), name, String(${g('color', '#38bdf8')}).trim()); }\n` + next()
     case 'light.setGlow':
-      return `${indent}api.lights.setGlow(${eid()}, Number(${g('glow', 1.5)}) || 0, Number(${g('falloff', 1.2)}) || 1);\n` + next()
+      return `${indent}{ const _id = _eid(${g('id', '')}); if (_id) api.lights.setGlow(_id, Number(${g('glow', 1.5)}) || 0, Number(${g('falloff', 1.2)}) || 1); }\n` + next()
     case 'nav.setObstacle':
       return `${indent}api.nav.setObstacle(_v3(${g('center', [0, 0, 0])}), Number(${g('radius', 1.5)}) || 1, Boolean(${g('blocked', true)}));\n` + next()
     case 'touch.setVisible':
       return `${indent}api.touch.setVisible(Boolean(${g('visible', true)}));\n` + next()
     case 'tween.scaleTo':
-      return `${indent}{ const _o = api.find(${eid()}); const _to = _v3(${g('target', [1, 1, 1])}); if (_o) { const _d = Math.max(0.01, Number(${g('duration', 0.4)}) || 0.4); const _tw = api.createTween(); _tw.tweenProperty(_o.scale, 'x', _to[0], _d).setTrans('sine').setEase('inOut'); _tw.parallel().tweenProperty(_o.scale, 'y', _to[1], _d).setTrans('sine').setEase('inOut'); _tw.parallel().tweenProperty(_o.scale, 'z', _to[2], _d).setTrans('sine').setEase('inOut'); } }\n` + next()
+      return `${indent}{ const _o = api.find(_eid(${g('id', '')})); const _to = _v3(${g('target', [1, 1, 1])}); if (_o) { const _d = Math.max(0.01, Number(${g('duration', 0.4)}) || 0.4); const _tw = api.createTween(); _tw.tweenProperty(_o.scale, 'x', _to[0], _d).setTrans('sine').setEase('inOut'); _tw.parallel().tweenProperty(_o.scale, 'y', _to[1], _d).setTrans('sine').setEase('inOut'); _tw.parallel().tweenProperty(_o.scale, 'z', _to[2], _d).setTrans('sine').setEase('inOut'); } }\n` + next()
     case 'save.saveSlot':
-      return `${indent}void api.saveSystem.save(String(${g('slot', 'autosave')}) || 'autosave');\n` + next()
+      return complete(`api.saveSystem.save(String(${g('slot', 'autosave')}) || 'autosave')`, '((r: any) => Boolean(r && (r.localSaved || r.cloudSaved)))')
     case 'save.loadSlot':
-      return `${indent}void api.saveSystem.load(String(${g('slot', 'autosave')}) || 'autosave');\n` + next()
-    case 'ad.show':
-      return `${indent}void api.platform.showAd(String(${g('kind', 'interstitial')}));\n` + next()
+      return complete(`api.saveSystem.load(String(${g('slot', 'autosave')}) || 'autosave')`)
+    case 'platform.ad': {
+      const out = v('success')
+      return `${indent}void (Boolean(${g('rewarded', false)}) ? api.platform.showRewarded() : api.platform.showInterstitial()).then((success: any) => { if (_dead) return; ${out} = Boolean(success);\n${next('completed', indent + '  ')}${indent} });\n`
+    }
+    case 'mat.set':
+      return `${indent}{ const _mid = String(${g('materialId', '')}); if (_mid) api.materials.set(_eid(${g('id', '')}), _mid); }\n` + next()
+    case 'entity.setParent': {
+      const out = v('updated')
+      return `${indent}const ${out} = api.setParent(_eid(${g('id', '')}), String(${g('parent', '')}).trim() || null);\n` + next()
+    }
+    case 'entity.setScale':
+      return `${indent}{ const _o = api.find(_eid(${g('id', '')})); const _s = _v3(${g('scale', [1, 1, 1])}); if (_o) _o.scale.fromArray(_s); }\n` + next()
+    case 'anim.pause':
+    case 'anim.resume':
+    case 'anim.stop':
+      return `${indent}api.animation.${node.type.split('.')[1]}(_eid(${g('id', '')}));\n` + next()
+    case 'audio.setPosition':
+      return `${indent}api.audio.setPosition(String(${g('handle', '')}), _v3(${g('position')}));\n` + next()
+    case 'audio.setSpeed':
+      return `${indent}api.audio.setSpeed(String(${g('handle', '')}), Number(${g('value', 1)}) || 1);\n` + next()
+    case 'audio.setLowpass':
+      return `${indent}api.audio.setLowpass(String(${g('handle', '')}), Number(${g('value', 20000)}) || 20000);\n` + next()
+    case 'graphics.setPostProcess':
+      return `${indent}{ const _opts = ${g('options')}; if (_opts && typeof _opts === 'object' && !Array.isArray(_opts)) api.graphics.setPostProcess(_opts); }\n` + next()
+    case 'ui.sendEvent': {
+      const out = v('sent')
+      const hasPayload = ctx.edges.some((e) => e.toNode === node.id && e.toPin === 'payload') || (node.inputs && node.inputs.payload !== undefined)
+      return `${indent}const ${out} = api.ui.sendEvent(String(${g('id', '')}), String(${g('name', '')}), ${hasPayload ? g('payload') : 'undefined'});\n` + next()
+    }
+    case 'ui.patchWidget': {
+      const out = v('updated')
+      return `${indent}const ${out} = Boolean((() => { const _patch = ${g('patch')}; return _patch && typeof _patch === 'object' && !Array.isArray(_patch) && api.ui.updateWidget(String(${g('id', '')}), _patch); })());\n` + next()
+    }
     default:
       return next()
   }
@@ -579,20 +684,32 @@ export function compileEventGraphToScript(graph: EventGraphData, assetName: stri
     counter,
   })
 
-  const resultPins: Record<string, string> = {
-    'var.set': 'value', 'entity.spawnPrefab': 'spawnedId',
-    'db.set': 'ok', 'db.upsertRow': 'ok', 'db.delete': 'ok', 'db.removeRow': 'ok', 'db.reset': 'ok',
+  // Output pins that are assigned before the node's continuation code runs, so
+  // they can be referenced from any generated branch. Async nodes expose
+  // result/error once their promise settles, matching the interpreter.
+  const resultPins: Record<string, string[]> = {
+    'var.set': ['value'], 'entity.spawnPrefab': ['spawnedId'],
+    'db.set': ['ok'], 'db.upsertRow': ['ok'], 'db.delete': ['ok'], 'db.removeRow': ['ok'], 'db.reset': ['ok'],
+    'platform.ad': ['success'],
+    'save.saveSlot': ['result', 'error'], 'save.loadSlot': ['result', 'error'],
+    'net.hostLan': ['result', 'error'], 'net.discoverLan': ['result', 'error'], 'net.connect': ['result', 'error'],
+    'steam.listLobbies': ['result', 'error'], 'steam.inviteFriends': ['result', 'error'],
+    'steam.relayStatus': ['result', 'error'], 'steam.createLobby': ['result', 'error'],
+    'steam.joinLobby': ['result', 'error'], 'steam.leaveLobby': ['result', 'error'],
+    'steam.cloudSave': ['result', 'error'],
   }
   const hasRandom = graph.nodes.some((node) => node.type === 'math.random')
   // Each event node gets its own execution scope; continuations capture that scope.
   const emitNode = (ctx: ScopeCtx, n: GraphNode, pin: string, indent: string) => {
     const declarations: string[] = []
     for (const node of graph.nodes) {
-      const output = resultPins[node.type]
-      if (!output) continue
-      const slot = '_out' + (++counter.n)
-      ctx.outVars.set(node.id + ':' + output, slot)
-      declarations.push('let ' + slot + ': any;')
+      const outputs = resultPins[node.type]
+      if (!outputs) continue
+      for (const output of outputs) {
+        const slot = '_out' + (++counter.n)
+        ctx.outVars.set(node.id + ':' + output, slot)
+        declarations.push('let ' + slot + ': any;')
+      }
     }
     if (hasRandom) declarations.push('const _draws = new Map<string, number>();')
     const body = genFromPin(ctx, n.id, pin, declarations.length ? indent + '  ' : indent)
@@ -647,6 +764,17 @@ ${body}${indent}}
     const ctx = makeCtx([[n.id + ':payload', 'payload']])
     const body = emitNode(ctx, n, 'exec', '        ')
     customSubs += `      _unsubs.push(api.events.on(${lit(evName)}, (payload: any) => {\n        if (_dead) return;\n${body}      }));\n`
+  }
+
+  // Generic runtime events (animation finished, nav arrival, scene loaded, ...)
+  // subscribe through api.events exactly like the interpreter does.
+  let runtimeSubs = ''
+  for (const n of graph.nodes) {
+    const runtimeEvent = GRAPH_RUNTIME_EVENTS.find((event) => event.type === n.type)
+    if (!runtimeEvent) continue
+    const bindings: [string, string][] = runtimeEvent.fields.map((field) => [n.id + ':' + field.id, `(outputs && typeof outputs === 'object' ? outputs[${lit(field.id)}] : undefined)`])
+    const body = emitNode(makeCtx(bindings), n, 'exec', '        ')
+    runtimeSubs += `      _unsubs.push(api.events.on(${lit(runtimeEvent.name)}, (outputs: any) => {\n        if (_dead) return;\n${body}      }));\n`
   }
 
   // Input action polling in onUpdate
@@ -722,7 +850,7 @@ ${hasRandom ? `  const _sampleOnce = (draws: Map<string, number>, id: string, ca
 
   return {
     onCreate() {
-${customSubs}    },
+${customSubs}${runtimeSubs}    },
     onStart() {
 ${emitEvents('event.start')}    },
     onEnable() {
@@ -761,28 +889,64 @@ ${emitEvents('event.destroy')}      } finally {
 const aotNodeTypes = new Set([
   'event.start', 'event.update', 'event.fixedUpdate', 'event.triggerEnter', 'event.triggerExit',
   'event.collision', 'event.click', 'event.custom', 'event.inputAction', 'event.enable', 'event.disable', 'event.destroy',
+  'event.netRpc', 'event.peerJoin', 'event.peerLeave', 'event.netChat',
+  ...GRAPH_RUNTIME_EVENTS.map((event) => event.type),
   'flow.branch', 'flow.sequence', 'flow.delay', 'flow.doOnce', 'flow.emitEvent', 'flow.print',
+  'flow.forLoop', 'flow.flipFlop', 'flow.gate',
   'var.get', 'var.set', 'vars.get', 'vars.set', 'worldState.get', 'worldState.set',
-  'math.op', 'math.clamp', 'math.lerp', 'math.random', 'logic.compare', 'logic.bool', 'str.concat',
-  'entity.findByName', 'entity.getPos', 'entity.setPos', 'entity.setRot', 'entity.setActive', 'entity.destroy', 'entity.spawnPrefab',
-  'steam.getUserName', 'net.getEntityVar', 'net.isHost', 'net.peerId', 'net.playerCount',
-  'input.gamepadAxis', 'input.gamepadButton', 'input.gamepadConnected',
+  'math.op', 'math.clamp', 'math.lerp', 'math.random', 'logic.compare', 'logic.bool', 'logic.select', 'str.concat',
+  'entity.findByName', 'entity.findByTag', 'entity.findByComponent', 'entity.getPos', 'entity.setPos', 'entity.setRot',
+  'entity.setActive', 'entity.destroy', 'entity.spawnPrefab', 'entity.self', 'entity.getParent', 'entity.getChildByName',
+  'entity.getChildren', 'entity.hasComponent', 'entity.getComponentProp', 'entity.setComponentProp',
+  'entity.setParent', 'entity.setScale',
+  'steam.getUserName', 'steam.unlockAchievement', 'steam.setRichPresence', 'steam.listLobbies', 'steam.inviteFriends',
+  'steam.relayStatus', 'steam.createLobby', 'steam.joinLobby', 'steam.leaveLobby', 'steam.cloudSave', 'steam.pendingInvite',
+  'net.getEntityVar', 'net.isHost', 'net.peerId', 'net.playerCount', 'net.getSyncedField', 'net.setSyncedField',
+  'net.status', 'net.discoverLan', 'net.hostLan', 'net.sendChat', 'net.setEntityVar', 'net.sendRpc',
+  'net.connect', 'net.disconnect',
+  'input.gamepadAxis', 'input.gamepadButton', 'input.gamepadConnected', 'input.pressed', 'input.move', 'input.pointer',
+  'player.info', 'player.teleport', 'player.setSpeed',
+  'camera.info', 'camera.worldToScreen', 'camera.screenToRay', 'camera.shake', 'camera.lookAt',
+  'physics.raycast', 'physics.impulse', 'physics.setVelocity',
+  'dialogue.start', 'dialogue.stop', 'quest.getStatus', 'quest.setStatus',
+  'anim.getState', 'anim.setParam', 'anim.setTrigger', 'anim.playState', 'anim.play', 'anim.crossfade',
+  'anim.pause', 'anim.resume', 'anim.stop', 'anim.getBonePos',
+  'nav.moveAgent', 'nav.stopAgent', 'nav.isMoving', 'nav.setObstacle', 'nav.findPath',
+  'fx.setShader', 'fx.setShaderUniform', 'fx.setShaderColor', 'fx.particleBurst', 'fx.particlePlay', 'fx.particleStop',
+  'fx.decalSpawn', 'scene.load', 'scene.current',
   'entity.hasTag', 'entity.getTags', 'entity.addTag', 'entity.removeTag',
-  'anim.getState', 'anim.setParam', 'anim.setTrigger', 'anim.playState',
-  'fx.setShader', 'fx.setShaderUniform', 'fx.setShaderColor',
-  'physics.raycast', 'camera.info', 'camera.worldToScreen', 'camera.screenToRay', 'dialogue.start',
+  'mat.getSurfaceAt', 'mat.setColor', 'mat.setEmissive', 'mat.set',
+  'light.setIntensity', 'light.setFlashlight', 'light.setGlow',
+  'env.setFog', 'graphics.setPostProcess',
+  'audio.play', 'audio.stop', 'audio.stopAll', 'audio.setVolume', 'audio.setBusVolume', 'audio.setPosition',
+  'audio.setSpeed', 'audio.setLowpass',
   'ui.getValue', 'ui.hasWidget', 'ui.isWidgetVisible', 'ui.current', 'ui.bindValue', 'ui.setColors',
-  'ui.open', 'ui.close', 'ui.back', 'ui.setHtml', 'ui.setText', 'ui.setVisible',
+  'ui.open', 'ui.close', 'ui.back', 'ui.setHtml', 'ui.setText', 'ui.setVisible', 'ui.sendEvent', 'ui.patchWidget',
+  'ui.mount', 'ui.unmount', 'ui.setBlur', 'ui.createScreen', 'ui.removeScreen', 'ui.createWidget', 'ui.updateWidget',
+  'ui.removeWidget',
+  'tween.moveTo', 'tween.scaleTo',
+  'touch.setVisible', 'terrain.layerAt',
+  'sequencer.play', 'sequencer.stop',
+  'save.saveSlot', 'save.loadSlot',
+  'platform.ad',
+  'vec3.make', 'vec3.break', 'vec3.math',
+  'array.make', 'array.get', 'array.set', 'array.push', 'array.removeAt', 'array.length', 'array.contains', 'array.forEach',
+  'map.make', 'map.get', 'map.set', 'map.delete', 'map.keys',
+  'object.make', 'object.getField', 'object.setField', 'object.toJson', 'object.fromJson',
+  'enum.equals', 'enum.switch',
   ...UI_WIDGET_ACTIONS.map((action) => action.type),
   ...DB_GRAPH_NODES.map(node => node.type),
 ])
+
+/** Node types the AOT nativizer can compile; everything else falls back to the interpreter. */
+export const AOT_SUPPORTED_NODE_TYPES = aotNodeTypes
 
 /** Compile eligible graphs and keep the interpreter for graphs with unsupported nodes. */
 export function nativizeProjectEventGraphs(project: Project, onFallback?: (asset: string, types: string[]) => void): number {
   const graphAssetIds = new Set<string>()
   for (const asset of project.assets) {
     if (asset.type !== 'graph') continue
-    const graphData = parseEventGraph(asset.data)
+    const graphData = migrateLegacyNodeTypes(parseEventGraph(asset.data))
     const unsupported = [...new Set(graphData.nodes.map((node) => node.type).filter((type) => !aotNodeTypes.has(type)))]
     if (graphData.functions.length) unsupported.push('graph functions')
     if (unsupported.length) {
