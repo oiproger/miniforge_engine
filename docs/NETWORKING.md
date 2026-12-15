@@ -68,3 +68,19 @@ pnpm exec playwright test steam-relay-lab.spec.ts
 ```
 
 Playwright проверяет два клиента Local Debug, Desktop-архив и жизненный цикл **Play with Steam** с подменой нативного IPC. Реальные Steam ID, маршрутизацию SDR и работу на двух сетях фиксируйте отдельно.
+
+## Лобби и браузер серверов (v3.2)
+
+Готовый внутриигровой виджет **Multiplayer Lobby / Server Browser** (Create / Join / Ready / Start) входит в рантайм: `api.net.showLobby()` открывает его, флаг **Built-in Lobby UI** в Multiplayer Settings показывает его автоматически на экране меню. Скриптам доступны `api.net.lobbyState()`, `setLobbyReady()`, `startLobbyGame()`, `listRooms()`, `onLobbyState()`, `onLobbyStart()`, а движок публикует события `lobby.state` и `lobby.start`.
+
+Ограничения и обнаружение комнат:
+
+| Механизм | Вместимость (`maxPlayers`) | Пароль комнаты | Публичный список |
+| --- | --- | --- | --- |
+| WebSocket relay (`server/relay-server.mjs`) | Сервер отклоняет лишних (`join-denied: full`) | Сервер сверяет SHA-256 (`join-denied: password`) | Метаданные комнаты + `list-rooms` / `GET /rooms`; скрытые комнаты не отдаются |
+| Steam P2P | `maxMembers` лобби Steam | Флаг `pwProtected` + проверка пароля на хосте (RPC `lobby:auth`) | `public: '0'` скрывает лобби из списка |
+| BroadcastChannel / локальный превью | Хост отклоняет по RPC `lobby:denied` | Хост запрашивает пароль (`lobby:auth-request`) | Локальный превью не публикуется наружу |
+
+Хост лобби — создатель комнаты: relay передаёт `hostId` в составе ростера, а без сервера побеждает самый ранний joinedAt (микросекундная метка), поэтому поздний игрок с «меньшим» peer ID не перехватывает авторитет. Пароль комнаты хранится только в виде хеша на relay и никогда не возвращается в списке.
+
+Проверки: `node --experimental-strip-types --test tests/network-lobby.check.mjs` — метаданные и листинг, отказ по вместимости, отказ по паролю, скрытые комнаты, `listRooms`, полный цикл Ready/Start и отказ «не того» пароля.
