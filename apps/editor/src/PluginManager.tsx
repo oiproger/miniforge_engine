@@ -10,9 +10,14 @@ import {
   Trash2,
   Code2,
   Power,
+  Globe,
+  Store,
 } from 'lucide-react'
 import {
+  COMMUNITY_SHOWCASE,
   EXAMPLE_PLUGINS,
+  fetchCommunityPlugin,
+  findShowcaseEntry,
   makeDefaultPlugin,
   parsePluginManifest,
   uid,
@@ -104,6 +109,65 @@ export function PluginManagerPanel({
     })
     setStatusMsg({ ok: true, text: `Created "${manifest.name}"` })
     onOpenAsset?.(id)
+  }
+
+  // v3.3 Community Showcase: 1-click install of curated .mfplugin.json by URL.
+  const [showcaseBusy, setShowcaseBusy] = useState<string | null>(null)
+  const [customUrl, setCustomUrl] = useState('')
+
+  const installManifest = (manifest: PluginManifest, message: string) => {
+    const newId = uid('plugin')
+    edit((proj) => {
+      const existing = proj.assets.find(
+        (x) => x.type === 'plugin' && parsePluginManifest(x.data).id === manifest.id,
+      )
+      if (existing) {
+        existing.name = manifest.name
+        existing.data = JSON.stringify({ ...manifest, enabled: true }, null, 2)
+      } else {
+        proj.assets.push({
+          id: newId,
+          name: manifest.name,
+          type: 'plugin',
+          data: JSON.stringify({ ...manifest, enabled: true }, null, 2),
+          properties: {},
+        })
+      }
+    })
+    setStatusMsg({ ok: true, text: message })
+  }
+
+  const installShowcaseEntry = async (entryId: string) => {
+    const entry = findShowcaseEntry(entryId)
+    if (!entry) return
+    setShowcaseBusy(entryId)
+    try {
+      const result = await fetchCommunityPlugin(entry.url, entry)
+      if (result.ok && result.manifest) {
+        installManifest(result.manifest, `Installed "${result.manifest.name}" from community catalog`)
+      } else {
+        setStatusMsg({ ok: false, text: result.message })
+      }
+    } finally {
+      setShowcaseBusy(null)
+    }
+  }
+
+  const installFromCustomUrl = async () => {
+    const url = customUrl.trim()
+    if (!url) return
+    setShowcaseBusy('custom-url')
+    try {
+      const result = await fetchCommunityPlugin(url)
+      if (result.ok && result.manifest) {
+        installManifest(result.manifest, `Installed "${result.manifest.name}" from URL`)
+        setCustomUrl('')
+      } else {
+        setStatusMsg({ ok: false, text: result.message })
+      }
+    } finally {
+      setShowcaseBusy(null)
+    }
   }
 
   const importPluginFile = async (file: File) => {
@@ -324,6 +388,80 @@ export function PluginManagerPanel({
             ))}
           </div>
         )}
+      </section>
+
+      {/* Section 3: Community Showcase (v3.3) — 1-click install by URL */}
+      <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 700, color: '#c3a6ff', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+          <Store size={14} /> Community Showcase ({COMMUNITY_SHOWCASE.length})
+        </div>
+        <div style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, background: '#141a24', display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+          <Globe size={13} style={{ color: '#7cc7ff', flexShrink: 0 }} />
+          <input
+            value={customUrl}
+            placeholder="https://…/my-plugin.mfplugin.json"
+            onChange={(e) => setCustomUrl(e.target.value)}
+            style={{ flex: 1, minWidth: 200, fontSize: 12 }}
+            onKeyDown={(e) => { if (e.key === 'Enter') void installFromCustomUrl() }}
+          />
+          <button
+            type="button"
+            className="mf-primary"
+            style={{ padding: '5px 10px', fontSize: 11.5 }}
+            disabled={showcaseBusy === 'custom-url' || !customUrl.trim()}
+            onClick={() => void installFromCustomUrl()}
+          >
+            <Download size={12} /> {showcaseBusy === 'custom-url' ? 'Fetching…' : 'Install by URL'}
+          </button>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10 }}>
+          {COMMUNITY_SHOWCASE.map((entry) => {
+            const installed = installedIds.has(entry.id)
+            return (
+              <div
+                key={entry.id}
+                style={{
+                  border: installed ? '1px solid rgba(126,231,135,0.3)' : '1px solid var(--border)',
+                  borderRadius: 8,
+                  padding: 12,
+                  background: '#151a26',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <strong style={{ fontSize: 13, color: '#eef3f8' }}>{entry.name}</strong>
+                  <span style={{ fontSize: 10.5, padding: '2px 7px', borderRadius: 99, background: 'rgba(195,166,255,0.16)', color: '#c3a6ff' }}>
+                    {entry.category}
+                  </span>
+                </div>
+                <p style={{ margin: 0, fontSize: 12, color: 'var(--muted)', lineHeight: 1.45 }}>{entry.description}</p>
+                {entry.note && (
+                  <p style={{ margin: 0, fontSize: 11, color: '#8fa3b8', fontStyle: 'italic' }}>{entry.note}</p>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 'auto', gap: 6 }}>
+                  <span style={{ fontSize: 10.5, color: '#64748b' }}>by {entry.author}</span>
+                  <button
+                    type="button"
+                    className="mf-primary"
+                    style={{ padding: '5px 10px', fontSize: 11.5 }}
+                    disabled={installed || showcaseBusy === entry.id}
+                    onClick={() => void installShowcaseEntry(entry.id)}
+                  >
+                    {installed ? (
+                      <><CheckCircle2 size={12} /> Installed</>
+                    ) : showcaseBusy === entry.id ? (
+                      <>Fetching…</>
+                    ) : (
+                      <><Download size={12} /> Install by URL</>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
       </section>
     </div>
   )
