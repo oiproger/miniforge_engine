@@ -16,7 +16,7 @@
 ### Networking priorities
 
 1. Verify native Steam and LAN on target operating systems and run cross-network Steam and WebRTC tests with two clients.
-2. Build a shared lobby UI, enforce room-specific access and capacity, and add protocol compatibility and reconnect/resync semantics.
+2. Build a shared lobby UI, enforce room-specific access and capacity, and add protocol compatibility and reconnect/resync semantics. → *shipped (built-in Lobby / Server Browser with Ready/Start, relay-enforced capacity + passwords, public/hidden discovery; wire-protocol version + project identity checks with clear denial reasons; full resync on join, on host migration and on request via `api.net.requestResync()` — `net.hostChanged` / `net.resynced` events): [docs/NETWORKING.md](docs/NETWORKING.md).*
 3. Expose ICE configuration and the active WebRTC path. Benchmark replication before adding prediction or scaling to larger rooms.
 4. Add an authoritative dedicated server when a game needs competitive rules or persistent matches.
 
