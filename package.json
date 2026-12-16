@@ -1,12 +1,12 @@
 {
   "name": "miniforge-engine",
-  "version": "3.0.3",
+  "version": "3.3.0",
   "private": true,
   "type": "module",
   "scripts": {
     "prepare:runtime": "node packages/exporter/prepare.mjs",
     "dev": "pnpm prepare:runtime && vite --host 0.0.0.0",
-    "build": "pnpm prepare:runtime && vite build",
+    "build": "pnpm prepare:runtime && node --max-old-space-size=4096 node_modules/vite/bin/vite.js build",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "node packages/graphics/device.mjs && vitest run",
@@ -17,9 +17,10 @@
     "desktop:game": "node apps/editor-desktop/build.mjs game",
     "docs:handbook": "tsx scripts/build-handbook.ts",
     "build:site": "node scripts/build-site.mjs",
-    "test:network": "node --experimental-strip-types --test tests/network-steam.check.mjs tests/steam-preview-bridge.check.mjs",
+    "test:network": "node --experimental-strip-types --test tests/network-steam.check.mjs tests/steam-preview-bridge.check.mjs tests/network-lobby.check.mjs tests/network-resilience.check.mjs",
     "test:examples": "node --test tests/network-examples.check.mjs",
-    "test:network-sync": "node --experimental-strip-types --test tests/network-sync-fields.check.mjs"
+    "test:network-sync": "node --experimental-strip-types --test tests/network-sync-fields.check.mjs",
+    "bench:network": "node --experimental-strip-types scripts/benchmark-replication.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.19.3",

@@ -15,9 +15,9 @@
 
 ### Networking priorities
 
-1. Verify native Steam and LAN on target operating systems and run cross-network Steam and WebRTC tests with two clients.
+1. Verify native Steam and LAN on target operating systems and run cross-network Steam and WebRTC tests with two clients. → *shipped (acceptance checklist & OS/scenario matrix prepared; live two-account / two-network / Steam depot & LAN run requires real environment): [docs/NATIVE_ACCEPTANCE_MATRIX.md](docs/NATIVE_ACCEPTANCE_MATRIX.md).*
 2. Build a shared lobby UI, enforce room-specific access and capacity, and add protocol compatibility and reconnect/resync semantics. → *shipped (built-in Lobby / Server Browser with Ready/Start, relay-enforced capacity + passwords, public/hidden discovery; wire-protocol version + project identity checks with clear denial reasons; full resync on join, on host migration and on request via `api.net.requestResync()` — `net.hostChanged` / `net.resynced` events): [docs/NETWORKING.md](docs/NETWORKING.md).*
-3. Expose ICE configuration and the active WebRTC path. Benchmark replication before adding prediction or scaling to larger rooms.
+3. Expose ICE configuration and the active WebRTC path. Benchmark replication before adding prediction or scaling to larger rooms. → *shipped (configurable `rtcIceServers` STUN/TURN & `rtcIceTransportPolicy` in Multiplayer Settings and `NetManager`, per-peer route diagnostics `host`/`srflx`/`prflx`/`relay`/`ws-fallback` in Net Debugger and `api.net.getPeerRoutes()`, plus Steam Cloud runtime flag + 10 Steam Event Graph/AOT nodes, and multi-client replication benchmark harness `pnpm bench:network`; forced TURN on two real networks and live WAN budgets require real environment): [docs/NETWORKING.md](docs/NETWORKING.md), [docs/REPLICATION_BENCHMARK.md](docs/REPLICATION_BENCHMARK.md).*
 4. Add an authoritative dedicated server when a game needs competitive rules or persistent matches.
 
 [Acceptance criteria and current limits](docs/NETWORKING.md)

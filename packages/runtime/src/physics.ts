@@ -9,7 +9,7 @@ export default async function createPhysics(
   view: Pick<RenderWorld, 'objects'>,
   scene: Scene,
 ): Promise<PhysicsSession> {
-  await R.init()
+  await (R.init as (opts?: Record<string, unknown>) => Promise<void>)({})
   const world = new R.World({ x: 0, y: -9.81, z: 0 }),
     queue = new R.EventQueue(true)
   const bodies = new Map<string, R.RigidBody>(),

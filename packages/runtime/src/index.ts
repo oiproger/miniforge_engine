@@ -1,5 +1,15 @@
 import { createDatabaseRuntime } from './database'
 import { RuntimePluginHost } from './plugins'
+import { EngineKernel, SimulationClock } from './architecture'
+import { CapabilityManager } from './capabilities'
+import { ComputeEngine } from './compute'
+import { XRRuntime, mountXRPlayOverlay } from './xr'
+import { LabRuntime, mountLabPlayOverlay, type LabAxis, type LabPresetId, type LabSensorType } from './lab'
+import { WorldUIRuntime, type WorldUIWidget } from './worldUI'
+import { EducationRuntime, mountEduPlayOverlay } from './education'
+import { createSubmissionBundle } from './hub'
+import { applyPerformanceProfile, getPerformanceProfileSpec } from './performance'
+import { DEFAULT_DIALOGUE_SCREEN_ID, I18nRegistry, MINIFORGE_ENGINE_VERSION, makeDialogueControls, makeDialogueScreen, makeScreen, makeScreenControls, migrateProjectToV4, type PerformanceProfileId, type ScreenPhase } from '../../project-schema/src'
 import { createDialogueRuntime } from './dialogue'
 import { SequencerPlayer } from './sequencer'
 import { parseEventGraph } from '../../project-schema/src'
@@ -42,6 +52,18 @@ export type { TweenTrans, TweenEase } from './tween'
 export { SaveManager } from './saveSystem'
 export type { SaveSnapshot, SaveOptions, LoadOptions } from './saveSystem'
 export type { TouchAPI, TouchPointerState, TouchEmulationOptions } from './touch'
+export { EngineKernel, SimulationClock } from './architecture'
+export type { EngineSubsystem, EngineSubsystemId, EngineSubsystemStatus, EngineSubsystemSummary, SimulationClockConfig, SimulationClockSnapshot, SimulationTickResult } from './architecture'
+export { CapabilityManager, detectCapabilities } from './capabilities'
+export type { CapabilityProbeEnv, ComputeBackendChoice, DeviceCapabilities, GraphicsModeChoice } from './capabilities'
+export { PERFORMANCE_PROFILES, applyPerformanceProfile, getPerformanceProfileSpec } from './performance'
+export type { PerformanceProfileSpec } from './performance'
+export { ScriptTimeoutError, ScriptWatchdog, SecurityViolationError, compileSandboxedScript, createSandboxPolicy, createScopedApi, instrumentLoopGuards, validateUntrustedScript } from './sandbox'
+export type { SandboxPolicy, WatchdogEntry } from './sandbox'
+export * from './compute'
+export * from './xr'
+export * from './lab'
+export * from './worldUI'
 
 const visible = (obj: SceneNode | null): boolean => !obj || (obj.visible && visible(obj.parent))
 interface Actor {
@@ -55,6 +77,24 @@ export async function startGame(
   project: Project,
   options: GameOptions,
 ): Promise<GameSession> {
+  project = migrateProjectToV4(project)
+  const simSettings = project.settings.simulation
+  const perfSettings = project.settings.performance
+  const kernel = new EngineKernel({
+    fixedStepHz: simSettings?.fixedStepHz ?? 60,
+    maxSubSteps: simSettings?.maxSubSteps ?? 4,
+    timeScale: simSettings?.timeScale ?? 1,
+  })
+  const capabilityManager = new CapabilityManager()
+  const computeEngine = new ComputeEngine({
+    preferredBackend: project.settings.compute?.preferredBackend ?? 'auto',
+    enableProfiling: Boolean(project.settings.compute?.enableProfiling),
+    assets: project.assets,
+    security: project.settings.security,
+  })
+  const i18nRegistry = new I18nRegistry(String(project.settings.language || 'en').startsWith('ru') ? 'ru' : 'en')
+  let activePerformanceProfile: PerformanceProfileId = (perfSettings?.profile as PerformanceProfileId) || 'balanced'
+  let activePerformanceSpec = getPerformanceProfileSpec(activePerformanceProfile, perfSettings)
   const started = performance.now(),
     platform = options.platform
   const sdkStart = performance.now()
@@ -144,6 +184,7 @@ export async function startGame(
   const steam = new SteamManager({
     localDebug: Boolean(options.preview && !steamPreviewInvoke && steamCfg?.localDebug),
     invoke: steamPreviewInvoke,
+    cloudSaves: steamCfg?.cloudSaves !== false,
   })
   const steamEnabled = steamCfg?.enabled || project.settings.multiplayer?.mode === 'steam-p2p'
   const steamReady = steamEnabled ? steam.init(Number(steamCfg?.appId || 480)) : undefined
@@ -164,6 +205,7 @@ export async function startGame(
     listAchievements: () => steam.listAchievements(),
     setRichPresence: (key: string, value: string) => steam.setRichPresence(key, value),
     clearRichPresence: () => steam.clearRichPresence(),
+    isCloudEnabled: () => steam.isCloudEnabled(),
     cloudWrite: (filename: string, content: string) => steam.cloudWrite(filename, content),
     cloudRead: (filename: string) => steam.cloudRead(filename),
     cloudDelete: (filename: string) => steam.cloudDelete(filename),
@@ -190,6 +232,12 @@ export async function startGame(
   const net = new NetManager()
   net.attachSteam(steam)
   const mpCfg = (project.settings as any).multiplayer || { mode: "singleplayer" }
+  if (Array.isArray(mpCfg.rtcIceServers) && mpCfg.rtcIceServers.length > 0) {
+    net.defaultRtcIceServers = mpCfg.rtcIceServers
+  }
+  if (mpCfg.rtcIceTransportPolicy === 'all' || mpCfg.rtcIceTransportPolicy === 'relay') {
+    net.defaultRtcIceTransportPolicy = mpCfg.rtcIceTransportPolicy
+  }
   const remoteNetTargets = new Map<string, { pos: Vec3; rot: Vec3; scale?: Vec3 }>()
   const remoteLocalProxies = new Map<string, string>()
   const peerProxies = new Map<string, Set<string>>()
@@ -477,6 +525,8 @@ export async function startGame(
     isConnected: () => net.connected,
     getLastError: () => net.lastError,
     getStats: () => net.getStats(),
+    getPeerRoutes: () => net.getPeerRoutes(),
+    refreshPeerRoutes: () => net.refreshWebRtcRoutes(),
     isHost: () => net.isHost,
     peerId: () => net.peerId,
     room: () => net.room,
@@ -577,6 +627,18 @@ export async function startGame(
   const qpInitialRole = qpInitial?.get("mpRole") || mpCfg.preferredRole
   if (qpInitialRole === "host") net.peerId = "0-host-" + Math.random().toString(36).slice(2, 6)
   if (qpInitialRole === "client") net.peerId = "1-client-" + Math.random().toString(36).slice(2, 6)
+  const previewNetStatsTimer = options.preview && typeof window !== 'undefined' && window.parent && window.parent !== window
+    ? globalThis.setInterval(() => {
+        if (!net.connected) return
+        try {
+          window.parent.postMessage({
+            __miniforgeNetStats: true,
+            role: qpInitialRole || (net.isHost ? 'host' : 'client'),
+            stats: net.getStats(),
+          }, '*')
+        } catch {}
+      }, 1000)
+    : null
 
   function autoConnectMultiplayer() {
     try {
@@ -597,6 +659,8 @@ export async function startGame(
             url: qpRoom ? "local" : mpCfg.serverUrl || "local",
             simulatedLatencyMs: Number(mpCfg.simulatedLatencyMs || 0),
             simulatedPacketLoss: Number(mpCfg.simulatedPacketLoss || 0),
+            rtcIceServers: mpCfg.rtcIceServers,
+            rtcIceTransportPolicy: mpCfg.rtcIceTransportPolicy,
           }).then(ok => { if (!ok) options.onEvent?.('net.error', net.lastError || 'Network connection failed') })
         }
       }
@@ -1009,8 +1073,448 @@ export async function startGame(
   const dialogueRuntime = createDialogueRuntime(project, () => lastApi!)
   const sequencerPlayer = new SequencerPlayer(project, () => lastApi!)
   const pluginHost = new RuntimePluginHost(project, options.scripts)
+  kernel.register({ id: 'scene', name: 'Scene Runtime', version: MINIFORGE_ENGINE_VERSION })
+  kernel.register({ id: 'graphics', name: 'Graphics Backend', version: MINIFORGE_ENGINE_VERSION })
+  kernel.register({ id: 'physics', name: 'Physics Backend', version: MINIFORGE_ENGINE_VERSION })
+  kernel.register({ id: 'plugin', name: 'Plugin Runtime', version: MINIFORGE_ENGINE_VERSION })
+  const cpeCfg = (project.settings.crossPlatformExport || {}) as Partial<import('../../project-schema/src').CrossPlatformExportSettings>
+  const mergedXrSettings = {
+    ...(project.settings.xr || {}),
+    autoPromptVR: project.settings.xr?.autoPromptVR ?? cpeCfg.vrAutoPrompt ?? false,
+    allowDesktopEmulator: project.settings.xr?.allowDesktopEmulator ?? cpeCfg.vrAllowDesktopEmulator ?? true,
+  }
+  const xrRuntime = new XRRuntime({
+    settings: mergedXrSettings,
+    canvas: world.renderer.domElement,
+    sceneAdapter: {
+      listGrabbables: () =>
+        scene.entities
+          .filter((e) => e.active)
+          .map((e) => {
+            const comp = e.components.find((c) => c.type === 'xrGrabbable' && c.enabled !== false)
+            if (!comp) return null
+            return {
+              id: e.id,
+              position: [...e.transform.position] as Vec3,
+              rotation: [...e.transform.rotation] as Vec3,
+              enabled: comp.enabled !== false,
+              grabMode: (comp.grabMode as 'free' | 'snap' | 'two-hand') ?? 'free',
+              throwVelocityScale: Number(comp.throwVelocityScale ?? 1.15) || 1.15,
+              returnOnDrop: Boolean(comp.returnOnDrop),
+            }
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null),
+      listPanels: () =>
+        scene.entities
+          .filter((e) => e.active)
+          .map((e) => {
+            const comp = e.components.find((c) => c.type === 'xrPanel' && c.enabled !== false)
+            if (!comp) return null
+            return {
+              id: e.id,
+              title: String(comp.title ?? e.name),
+              text: String(comp.text ?? ''),
+              position: [...e.transform.position] as Vec3,
+              rotation: [...e.transform.rotation] as Vec3,
+              width: Number(comp.width ?? 1.6) || 1.6,
+              height: Number(comp.height ?? 1.0) || 1.0,
+              interactive: comp.interactive !== false,
+              billboard: Boolean(comp.billboard),
+            }
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null),
+      setEntityTransform: (entityId, position, rotation) => {
+        const ent = scene.entities.find((e) => e.id === entityId)
+        if (!ent) return
+        ent.transform.position = [position[0], position[1], position[2]]
+        if (rotation) ent.transform.rotation = [rotation[0], rotation[1], rotation[2]]
+        const obj = world.objects.get(entityId)
+        if (obj) obj.position.set(position[0], position[1], position[2])
+        physics?.teleportBody?.(entityId, position)
+      },
+      applyThrowVelocity: (entityId, velocity) => {
+        physics?.setVelocity?.(entityId, velocity)
+      },
+      setPanelText: (entityId, text) => {
+        const ent = scene.entities.find((e) => e.id === entityId)
+        const comp = ent?.components.find((c) => c.type === 'xrPanel')
+        if (comp) comp.text = text
+      },
+    },
+  })
+  kernel.register(computeEngine.asSubsystem())
+  const hasXREntities = scene.entities.some((e) =>
+    e.components.some((c) => c.type === 'xrGrabbable' || c.type === 'xrPanel'),
+  )
+  const xrOverlay =
+    project.settings.xr?.enabled || hasXREntities
+      ? mountXRPlayOverlay(
+          container,
+          xrRuntime,
+          (id) => scene.entities.find((e) => e.id === id)?.name ?? id,
+          (id) => {
+            const ent = scene.entities.find((e) => e.id === id)
+            const comp = ent?.components.find((c) => c.type === 'xrPanel')
+            return comp ? { title: String(comp.title ?? ent?.name ?? 'VR Panel'), text: String(comp.text ?? '') } : null
+          },
+        )
+      : null
+  kernel.register({
+    id: 'xr',
+    name: 'XR Runtime',
+    version: MINIFORGE_ENGINE_VERSION,
+    onRender: (renderDt: number) => {
+      xrRuntime.update(renderDt)
+      xrOverlay?.update()
+    },
+    dispose: () => {
+      xrOverlay?.dispose()
+      xrRuntime.dispose()
+    },
+  })
+  xrRuntime.on('sessionStart', (p) => emit('xr.sessionStart', p))
+  xrRuntime.on('sessionEnd', (p) => emit('xr.sessionEnd', p))
+  xrRuntime.on('teleport', (p) => emit('xr.teleport', p))
+  xrRuntime.on('snapTurn', (p) => emit('xr.snapTurn', p))
+  xrRuntime.on('grab', (p) => emit('xr.grab', p))
+  xrRuntime.on('release', (p) => emit('xr.release', p))
+  xrRuntime.on('panelHover', (p) => emit('xr.panelHover', p))
+  xrRuntime.on('panelClick', (p) => emit('xr.panelClick', p))
+
+  const labRuntime = new LabRuntime({
+    settings: project.settings.lab,
+    sceneAdapter: {
+      getSensorEntities: () =>
+        scene.entities
+          .filter((e) => e.active)
+          .flatMap((e) =>
+            e.components
+              .filter((c) => c.type === 'labSensor' && c.enabled !== false)
+              .map((comp) => ({
+                entityId: e.id,
+                entityName: e.name,
+                position: [...e.transform.position] as Vec3,
+                rotation: [...e.transform.rotation] as Vec3,
+                velocity: physics?.getVelocity?.(e.id),
+                sensorType: (comp.sensorType || 'position') as LabSensorType,
+                channel: String(comp.channel || comp.channelId || `${e.name}_${comp.sensorType || 'position'}`),
+                unit: String(comp.unit ?? 'm'),
+                axis: (comp.axis || 'y') as LabAxis,
+                targetEntity: comp.targetEntity ? String(comp.targetEntity) : undefined,
+                sampleRateHz: Number(comp.sampleRateHz ?? project.settings.lab?.defaultSampleRateHz ?? 30) || 30,
+                color: String(comp.color || '#38bdf8'),
+                minValue: comp.minValue !== undefined && comp.minValue !== '' ? Number(comp.minValue) : undefined,
+                maxValue: comp.maxValue !== undefined && comp.maxValue !== '' ? Number(comp.maxValue) : undefined,
+              })),
+          ),
+      getApparatusEntities: () =>
+        scene.entities
+          .filter((e) => e.active)
+          .flatMap((e) =>
+            e.components
+              .filter((c) => c.type === 'labApparatus' && c.enabled !== false)
+              .map((comp) => ({
+                entityId: e.id,
+                entityName: e.name,
+                position: [...e.transform.position] as Vec3,
+                preset: (comp.preset || 'pendulum') as LabPresetId,
+                channelPrefix: String(comp.channelPrefix ?? comp.preset ?? 'lab'),
+                autoRun: comp.autoRun !== false,
+                sampleRateHz: Number(comp.sampleRateHz ?? project.settings.lab?.defaultSampleRateHz ?? 30) || 30,
+                params: (comp.params && typeof comp.params === 'object' ? { ...comp.params } : {}) as Record<string, number>,
+                parts: (comp.parts && typeof comp.parts === 'object' ? { ...comp.parts } : {}) as Record<string, string>,
+              })),
+          ),
+      getEntityPosition: (idOrName) => {
+        const ent = scene.entities.find((e) => e.id === idOrName || e.name === idOrName)
+        return ent ? ([...ent.transform.position] as Vec3) : null
+      },
+      setEntityTransform: (entityId, position, rotation, scale) => {
+        const ent = scene.entities.find((e) => e.id === entityId)
+        const obj = world.objects.get(entityId)
+        if (position) {
+          if (ent) ent.transform.position = [position[0], position[1], position[2]]
+          if (obj) obj.position.set(position[0], position[1], position[2])
+        }
+        if (rotation) {
+          if (ent) ent.transform.rotation = [rotation[0], rotation[1], rotation[2]]
+          if (obj) obj.rotation.set(rotation[0], rotation[1], rotation[2])
+        }
+        if (scale) {
+          if (ent) ent.transform.scale = [scale[0], scale[1], scale[2]]
+          if (obj) obj.scale.set(scale[0], scale[1], scale[2])
+        }
+      },
+      setEntityEmissive: (entityId, hex, intensity) => {
+        materialsAPI.setEmissive(entityId, hex, intensity)
+      },
+    },
+  })
+  const hasLabSensors = scene.entities.some((e) =>
+    e.components.some((c) => (c.type === 'labSensor' || c.type === 'labApparatus') && c.enabled !== false),
+  )
+  const labOverlay =
+    (project.settings.lab?.enabled || hasLabSensors) && project.settings.lab?.showOverlay !== false && project.settings.lab?.showOscilloscopeInPlay !== false
+      ? mountLabPlayOverlay(container, labRuntime)
+      : null
+  kernel.register({
+    id: 'lab',
+    name: 'Virtual Lab Runtime',
+    version: MINIFORGE_ENGINE_VERSION,
+    onFixedUpdate: (fixedDt: number) => {
+      labRuntime.stepFixed(fixedDt)
+    },
+    onRender: () => {
+      labOverlay?.update()
+    },
+    dispose: () => {
+      labOverlay?.dispose()
+      labRuntime.dispose()
+    },
+  })
+  labRuntime.on('sample', (p) => emit('lab.sample', p))
+  labRuntime.on('recordingStart', (p) => emit('lab.recordingStart', p))
+  labRuntime.on('recordingStop', (p) => emit('lab.recordingStop', p))
+  labRuntime.on('annotation', (p) => emit('lab.annotation', p))
+
+  const worldUIRuntime = new WorldUIRuntime({
+    getScreens: () =>
+      scene.entities
+        .filter((e) => e.active)
+        .flatMap((e) =>
+          e.components
+            .filter((c) => c.type === 'worldUI' && c.enabled !== false)
+            .map((comp) => {
+              const rawSource = comp.sourceType === 'htmlAsset' ? 'html' : comp.sourceType
+              const explicitSource = rawSource as 'html' | 'uiScreen' | 'uiElement' | 'widgets' | undefined
+              const sourceType =
+                explicitSource ||
+                (comp.htmlAssetId || comp.html
+                  ? 'html'
+                  : comp.uiScreenId
+                    ? 'uiScreen'
+                    : comp.uiElementId
+                      ? 'uiElement'
+                      : Array.isArray(comp.widgets) && comp.widgets.length > 0
+                        ? 'widgets'
+                        : 'html')
+              const liveNode = world.objects.get(e.id)
+              return {
+                entityId: e.id,
+                entityName: e.name,
+                sourceType,
+                position: liveNode
+                  ? ([liveNode.position.x, liveNode.position.y, liveNode.position.z] as Vec3)
+                  : ([...e.transform.position] as Vec3),
+                rotation: liveNode
+                  ? ([liveNode.rotation.x, liveNode.rotation.y, liveNode.rotation.z] as Vec3)
+                  : ([...e.transform.rotation] as Vec3),
+                scale: liveNode
+                  ? ([liveNode.scale.x, liveNode.scale.y, liveNode.scale.z] as Vec3)
+                  : ([...e.transform.scale] as Vec3),
+                worldMatrix: liveNode ? Array.from(liveNode.worldMatrix()) : undefined,
+                width: Number(comp.width ?? 1) || 1,
+                height: Number(comp.height ?? 1) || 1,
+                resolutionW: Math.max(256, Math.min(2048, Number(comp.resolutionW ?? 640) || 640)),
+                resolutionH: Math.max(256, Math.min(2048, Number(comp.resolutionH ?? 480) || 480)),
+                title: String(comp.title ?? e.name),
+                background: String(comp.background || '#0b111b'),
+                accentColor: String(comp.accentColor || '#38bdf8'),
+                interactive: comp.interactive !== false,
+                billboard: Boolean(comp.billboard),
+                scrollable: comp.scrollable !== false,
+                opacity: Number.isFinite(Number(comp.opacity)) ? Math.max(0.05, Math.min(1, Number(comp.opacity))) : 1,
+                htmlAssetId: comp.htmlAssetId ? String(comp.htmlAssetId) : undefined,
+                html: typeof comp.html === 'string' ? comp.html : undefined,
+                css: typeof comp.css === 'string' ? comp.css : undefined,
+                js: typeof comp.js === 'string' ? comp.js : undefined,
+                uiScreenId: comp.uiScreenId ? String(comp.uiScreenId) : undefined,
+                uiElementId: comp.uiElementId ? String(comp.uiElementId) : undefined,
+                widgets: Array.isArray(comp.widgets) ? (comp.widgets as WorldUIWidget[]) : [],
+              }
+            }),
+        ),
+    screenToRay: (x, y) => world.screenToRay(x, y),
+    worldToScreen: (pos) => world.worldToScreen(pos),
+    setEntityCanvasTexture: (entityId, canvas) => world.setEntityLiveCanvasTexture(entityId, canvas),
+    getCameraPosition: () => [world.camera.position.x, world.camera.position.y, world.camera.position.z],
+    getEntityWorldMatrix: (entityId) => {
+      const node = world.objects.get(entityId)
+      return node ? Array.from(node.worldMatrix()) : undefined
+    },
+    resolveHtmlAsset: (assetId) => {
+      const a = project.assets.find((x) => x.id === assetId && (x.type === 'html' || x.type === 'text'))
+      if (!a) return null
+      return {
+        html: a.data || '',
+        css: String(a.properties?.css || ''),
+        js: String(a.properties?.js || ''),
+      }
+    },
+    resolveUIScreen: (screenId) => {
+      if (!screenId) return null
+      const scr = (project.screens || []).find((x) => x.id === screenId || x.phase === screenId)
+      if (scr) {
+        const items = (project.ui || []).filter(
+          (u) => u.screen === scr.id || (!u.screen && scr.phase === 'playing'),
+        )
+        return { background: scr.background, items }
+      }
+      const defaultNames: Record<string, string> = {
+        playing: 'Game HUD',
+        menu: 'Main menu',
+        paused: 'Pause',
+        results: 'Results',
+      }
+      if (screenId === DEFAULT_DIALOGUE_SCREEN_ID) {
+        const defScr = makeDialogueScreen()
+        const customItems = (project.ui || []).filter((u) => u.screen === DEFAULT_DIALOGUE_SCREEN_ID)
+        return {
+          background: defScr.background,
+          items: customItems.length ? customItems : makeDialogueControls(DEFAULT_DIALOGUE_SCREEN_ID),
+        }
+      }
+      if (screenId in defaultNames) {
+        const defScr = makeScreen(screenId as ScreenPhase, defaultNames[screenId])
+        const starterItems = makeScreenControls(defScr).map((el, i) => ({
+          ...el,
+          id: `${screenId}-control-${i}`,
+        }))
+        const customItems = (project.ui || []).filter(
+          (u) => u.screen === screenId || (!u.screen && screenId === 'playing'),
+        )
+        return {
+          background: defScr.background,
+          items: [...starterItems, ...customItems],
+        }
+      }
+      const items = (project.ui || []).filter((u) => u.screen === screenId)
+      return { background: undefined, items }
+    },
+    resolveUIElement: (elementId) => {
+      const root = (project.ui || []).find((u) => u.id === elementId)
+      if (!root) return null
+      const children = (project.ui || []).filter((u) => u.parentId === elementId)
+      return { items: [root, ...children] }
+    },
+    resolveAssetData: (assetId) => project.assets.find((a) => a.id === assetId)?.data,
+    getVariables: () => ({ ...vars, best }),
+    setEntityRotation: (entityId, rot) => {
+      const ent = scene.entities.find((e) => e.id === entityId)
+      if (ent) ent.transform.rotation = [rot[0], rot[1], rot[2]]
+      const obj = world.objects.get(entityId)
+      if (obj) obj.rotation.set(rot[0], rot[1], rot[2])
+    },
+    getLabRuntime: () => labRuntime,
+    onEvent: (name, payload) => emit(name, payload),
+    onSetVar: (key, val) => {
+      vars[key] = val
+      emit('var:' + key, val)
+    },
+    onUIAction: (action, target) => {
+      if (action === 'open' && target) overlay.open(target)
+      else if (action === 'close') overlay.close()
+      else if (action === 'back') overlay.back()
+      else if (action === 'pause') pause()
+      else emit('ui.action', { action, target })
+    },
+  })
+  worldUIRuntime.attachToContainer(container)
+  kernel.register({
+    id: 'ui3d',
+    name: 'Interactive 3D World UI',
+    version: MINIFORGE_ENGINE_VERSION,
+    dispose: () => {
+      worldUIRuntime.dispose()
+    },
+  })
+
+  const eduCfg = (project.settings.education || {}) as {
+    enabled?: boolean
+    showOverlayInPlay?: boolean
+    studentName?: string
+    activeAssignmentId?: string
+    assignments?: import('../../project-schema/src').EduAssignment[]
+  }
+  const eduRuntime = new EducationRuntime({
+    getVariables: () => ({ ...vars, best }),
+    getSensorStats: (ch) => labRuntime.getStats(ch),
+    getEntityPosition: (nameOrId) => {
+      const ent = scene.entities.find((e) => e.id === nameOrId || e.name === nameOrId)
+      if (!ent) return undefined
+      const obj = world.objects.get(ent.id)
+      return obj ? [obj.position.x, obj.position.y, obj.position.z] : [...ent.transform.position]
+    },
+    getSceneEntities: () => scene.entities,
+    onEvent: (name, payload) => {
+      events.emit(name, payload)
+    },
+  })
+  const eduAssignments = Array.isArray(eduCfg.assignments) ? eduCfg.assignments : []
+  const activeEduAssignment =
+    eduAssignments.find((a) => a.id === eduCfg.activeAssignmentId) || eduAssignments[0] || null
+  if (eduCfg.enabled && activeEduAssignment) {
+    eduRuntime.loadAssignment(activeEduAssignment, eduCfg.studentName || '')
+  }
+  const classroomCfg = (project.settings?.classroom || {}) as Partial<import('../../project-schema/src').ClassroomHubSettings>
+  const eduOverlay =
+    eduCfg.enabled && activeEduAssignment && eduCfg.showOverlayInPlay !== false && activeEduAssignment.showOverlayInPlay !== false
+      ? mountEduPlayOverlay(container, eduRuntime, {
+          onSubmitWork: classroomCfg.enabled
+            ? () => {
+                const rep = eduRuntime.generateReport()
+                if (!rep) return
+                const bundle = createSubmissionBundle(project, rep, {
+                  studentId: classroomCfg.studentId,
+                  studentName: classroomCfg.studentName || eduCfg.studentName || rep.studentName,
+                  studentGroup: classroomCfg.studentGroup,
+                  includeProjectSnapshot: false,
+                })
+                const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
+                const url = URL.createObjectURL(blob)
+                const a = document.createElement('a')
+                a.href = url
+                a.download = `${(bundle.student.name || 'student').replace(/[^a-zA-Z0-9_-]+/g, '_')}-${bundle.assignmentId}.mfsub.json`
+                document.body.appendChild(a)
+                a.click()
+                a.remove()
+                setTimeout(() => URL.revokeObjectURL(url), 1000)
+              }
+            : undefined,
+        })
+      : null
+  kernel.register({
+    id: 'edu',
+    name: 'Education Platform',
+    version: MINIFORGE_ENGINE_VERSION,
+    onFixedUpdate: (fixedDt: number) => {
+      if (eduRuntime.getAssignment()) {
+        eduRuntime.step(fixedDt)
+        eduRuntime.evaluate()
+        eduOverlay?.update()
+      }
+    },
+    dispose: () => {
+      eduOverlay?.dispose()
+    },
+  })
+  const applyActiveProfile = (profile: PerformanceProfileId, overrides?: Partial<import('../../project-schema/src').PerformanceSettings>) => {
+    activePerformanceProfile = profile
+    activePerformanceSpec = applyPerformanceProfile(profile, graphicsAPI, overrides)
+    emit('engine.performanceProfileChanged', { profile, spec: activePerformanceSpec })
+    return activePerformanceSpec
+  }
+  applyPerformanceProfile(activePerformanceProfile, graphicsAPI, perfSettings)
+  void capabilityManager.probe().then((caps) => {
+    if (disposed) return
+    if (perfSettings?.autoDetect) {
+      const rec = capabilityManager.recommendPerformanceProfile(caps, Boolean(project.settings.xr?.enabled))
+      applyActiveProfile(rec, perfSettings)
+    }
+  })
   const steamSaveName = (key: string) => encodeURIComponent(key) + '.json'
-  const savePlatform: GameOptions['platform'] = steamReady ? {
+  const steamCloudEnabled = Boolean(steamReady && steamCfg?.cloudSaves !== false)
+  const savePlatform: GameOptions['platform'] = steamCloudEnabled ? {
     ...platform,
     async saveCloud(key, value) {
       await steamReady
@@ -1065,6 +1569,8 @@ export async function startGame(
     events.emit(name, payload)
     options.onEvent?.(name, payload)
     overlay.dispatchEvent?.(name, payload)
+    worldUIRuntime.forwardEventToHtml(name, payload)
+    if (!name.startsWith('edu.')) eduRuntime.recordEvent(name)
   }
   function quiet() {
     input.clear()
@@ -1762,6 +2268,203 @@ export async function startGame(
         isPlaying: (id) => sequencerPlayer.isPlaying(id),
       },
       save: { get: (key) => platform.loadData(key), set: (key, value) => platform.saveData(key, value) },
+      engine: {
+        version: MINIFORGE_ENGINE_VERSION,
+        getClockSnapshot: () => kernel.clock.getSnapshot(),
+        setFixedStepHz: (hz) => kernel.clock.setFixedStepHz(hz),
+        setTimeScale: (scale) => kernel.clock.setTimeScale(scale),
+        pauseSimulation: () => kernel.clock.pause(),
+        resumeSimulation: () => kernel.clock.resume(),
+        stepSimulation: () => kernel.clock.stepOnce((fixedDt, stepIdx) => {
+          control(fixedDt)
+          physics?.step(fixedDt, contact)
+          for (const [id, others] of activeTriggers) {
+            for (const other of others) lifecycle.call('onTriggerStay', id, other, fixedDt)
+          }
+          if (lastApi) { pluginHost.start(lastApi); pluginHost.fixedUpdate(fixedDt, lastApi) }
+          lifecycle.call('onFixedUpdate', undefined, fixedDt)
+          kernel.fixedStepAll(fixedDt, stepIdx)
+        }),
+        listSubsystems: () => kernel.list(),
+      },
+      capabilities: {
+        probe: () => capabilityManager.probe(),
+        getCached: () => capabilityManager.getCached(),
+        selectComputeBackend: (preferred) => {
+          const c = capabilityManager.getCached()
+          return c ? capabilityManager.selectComputeBackend(c, preferred) : 'cpu-sync'
+        },
+        selectGraphicsMode: (preferWebGPU) => {
+          const c = capabilityManager.getCached()
+          return c ? capabilityManager.selectGraphicsMode(c, preferWebGPU) : 'webgl2'
+        },
+        recommendPerformanceProfile: (xrRequested) => {
+          const c = capabilityManager.getCached()
+          return c ? capabilityManager.recommendPerformanceProfile(c, xrRequested) : activePerformanceProfile
+        },
+      },
+      performance: {
+        getProfile: () => activePerformanceProfile,
+        getSpec: () => activePerformanceSpec,
+        applyProfile: (profile, overrides) => applyActiveProfile(profile, overrides),
+      },
+      i18n: {
+        getLocale: () => i18nRegistry.getLocale(),
+        setLocale: (loc) => i18nRegistry.setLocale(loc),
+        t: (key, params) => i18nRegistry.t(key, params),
+        registerMessages: (loc, messages) => i18nRegistry.registerMessages(loc, messages),
+      },
+      compute: {
+        init: () => computeEngine.init(),
+        getBackend: () => computeEngine.getBackendKind(),
+        createBuffer: (desc) => computeEngine.createBuffer(desc),
+        writeBuffer: (handle, data, offset) => computeEngine.writeBuffer(handle, data, offset),
+        createPipeline: (desc) => computeEngine.createPipeline(desc),
+        dispatchPasses: (passes, label) => computeEngine.dispatchPasses(passes, label),
+        readBuffer: (handle) => computeEngine.readBuffer(handle),
+        readFloat32: (handle) => computeEngine.readFloat32(handle),
+        disposeBuffer: (handle) => computeEngine.disposeBuffer(handle),
+        getProfileHistory: () => computeEngine.getProfileHistory(),
+        createSimulation: (preset, opts) => computeEngine.createSimulation(preset, opts),
+        listAssets: () => computeEngine.listAssets(),
+        runAsset: (idOrName, uniformsOverride, passes) => computeEngine.runAsset(idOrName, uniformsOverride, passes),
+        setUniform: (idOrName, name, value) => computeEngine.setAssetUniform(idOrName, name, value),
+        getUniform: (idOrName, name) => computeEngine.getAssetUniform(idOrName, name),
+        readAssetBuffer: (idOrName, binding) => computeEngine.readAssetBuffer(idOrName, binding),
+        writeAssetBuffer: (idOrName, binding, data) => computeEngine.writeAssetBuffer(idOrName, binding, data),
+        resetAsset: (idOrName) => computeEngine.resetAsset(idOrName),
+        applyToScene: async (idOrName, opts) => {
+          const spec = computeEngine.getAssetSpec(idOrName)
+          const binding = opts?.binding ?? 1
+          const stride = Math.max(3, Math.floor(opts?.stride ?? 4))
+          const scale = Number.isFinite(opts?.scale) ? Number(opts?.scale) : (spec?.positionScale ?? 1)
+          const data = await computeEngine.readAssetBuffer(idOrName, binding)
+          let targets: Entity[] = []
+          if (opts?.entityIds?.length) {
+            const idSet = new Set(opts.entityIds)
+            targets = scene.entities.filter((e) => idSet.has(e.id))
+          } else {
+            const tag = opts?.tag || spec?.targetTag || ''
+            if (tag) {
+              targets = scene.entities.filter((e) => {
+                const rawTags = e.properties?.tags
+                if (Array.isArray(rawTags)) return rawTags.includes(tag)
+                if (typeof rawTags === 'string') return rawTags.split(',').map((s) => s.trim()).includes(tag)
+                return e.properties?.tag === tag
+              })
+            }
+          }
+          const maxCount = Math.min(targets.length, Math.floor(data.length / stride))
+          for (let i = 0; i < maxCount; i++) {
+            const ent = targets[i]
+            const x = data[i * stride] * scale
+            const y = data[i * stride + 1] * scale
+            const z = data[i * stride + 2] * scale
+            ent.transform.position = [x, y, z]
+            const obj = world.objects.get(ent.id)
+            if (obj) obj.position.set(x, y, z)
+          }
+          return maxCount
+        },
+      },
+      xr: {
+        isSupported: () => xrRuntime.isSupported(),
+        isActive: () => xrRuntime.isActive(),
+        getMode: () => xrRuntime.getMode(),
+        enterVR: (opts) => xrRuntime.enterVR(opts),
+        exitVR: () => xrRuntime.exitVR(),
+        getRigPosition: () => xrRuntime.getRigPosition(),
+        setRigPosition: (pos) => xrRuntime.setRigPosition(pos),
+        getHeadPose: () => xrRuntime.getHeadPose(),
+        getController: (hand) => xrRuntime.getController(hand),
+        getTeleportArc: () => xrRuntime.getTeleportArc(),
+        teleportTo: (target) => xrRuntime.teleportTo(target),
+        snapTurn: (degrees) => xrRuntime.snapTurn(degrees),
+        grab: (hand, entityId) => xrRuntime.grab(hand, entityId),
+        release: (hand) => xrRuntime.release(hand),
+        raycastPanels: (hand) => xrRuntime.raycastPanels(hand),
+        clickPanel: (hand) => xrRuntime.clickPanel(hand),
+        setPanelText: (entityId, text) => xrRuntime.setPanelText(entityId, text),
+        setEmulatorInput: (patch) => xrRuntime.setEmulatorInput(patch),
+        getSettings: () => xrRuntime.getSettings(),
+        updateSettings: (patch) => xrRuntime.updateSettings(patch),
+      },
+      lab: {
+        registerChannel: (def) => labRuntime.registerChannel(def),
+        removeChannel: (id) => labRuntime.removeChannel(id),
+        listChannels: () => labRuntime.listChannels(),
+        recordSample: (channelId, value, timeSec) => labRuntime.recordSample(channelId, value, timeSec),
+        addAnnotation: (label, channelId) => labRuntime.addAnnotation(label, channelId),
+        getAnnotations: () => labRuntime.getAnnotations(),
+        startRecording: (resetTime) => labRuntime.startRecording(resetTime),
+        stopRecording: () => labRuntime.stopRecording(),
+        isRecording: () => labRuntime.isRecording(),
+        clearData: () => labRuntime.clearData(),
+        getTime: () => labRuntime.getTime(),
+        getSeries: (channelId, maxPoints) => labRuntime.getSeries(channelId, maxPoints),
+        getLatest: (channelId) => labRuntime.getLatest(channelId),
+        getStats: (channelId) => labRuntime.getStats(channelId),
+        getAllStats: () => labRuntime.getAllStats(),
+        exportCSV: (channelIds) => labRuntime.exportCSV(channelIds),
+        exportJSON: (title) => labRuntime.exportJSON(title),
+        listApparatus: () => labRuntime.listApparatus(),
+        setApparatusParam: (entityId, key, val) => labRuntime.setApparatusParam(entityId, key, val),
+        setApparatusRunning: (entityId, running) => labRuntime.setApparatusRunning(entityId, running),
+        resetApparatus: (entityId) => labRuntime.resetApparatus(entityId),
+        setParameter: (key, value, entityId) => labRuntime.setParameter(key, value, entityId),
+        resetExperiment: (entityId) => labRuntime.resetExperiment(entityId),
+        loadPreset: (presetId, params) => labRuntime.loadPreset(presetId, params),
+        getSettings: () => labRuntime.getSettings(),
+        updateSettings: (patch) => labRuntime.updateSettings(patch),
+      },
+      edu: {
+        completeTask: (taskId, note) => eduRuntime.completeTask(taskId, note),
+        reportMetric: (key, value) => eduRuntime.reportMetric(key, value),
+        getProgress: () => eduRuntime.getProgress(),
+        getScore: () => eduRuntime.getProgress()?.earnedPoints ?? 0,
+        isPassed: () => Boolean(eduRuntime.getProgress()?.passed),
+        useHint: (taskId) => eduRuntime.useHint(taskId),
+        getReport: () => eduRuntime.generateReport(),
+        getClassroomInfo: () => (project.settings?.classroom ? { ...(project.settings.classroom as import('../../project-schema/src').ClassroomHubSettings) } : null),
+        createSubmission: (opts) => {
+          const rep = eduRuntime.generateReport()
+          if (!rep) return null
+          return createSubmissionBundle(project, rep, opts)
+        },
+      },
+      ui3d: {
+        setText: (entityId, widgetId, text) => worldUIRuntime.setText(entityId, widgetId, text),
+        setValue: (entityId, widgetId, value) => worldUIRuntime.setValue(entityId, widgetId, value),
+        getValue: (entityId, widgetId) => worldUIRuntime.getValue(entityId, widgetId),
+        appendLog: (entityId, line, widgetId) => worldUIRuntime.appendLog(entityId, line, widgetId),
+        scroll: (entityId, deltaY) => worldUIRuntime.scroll(entityId, deltaY),
+        focus: (entityId, widgetId) => worldUIRuntime.focus(entityId, widgetId),
+        blur: () => worldUIRuntime.blur(),
+        getFocused: () => worldUIRuntime.getFocused(),
+        redraw: (entityId) => worldUIRuntime.redraw(entityId),
+        setVisible: (entityId, visible) => {
+          const ent = scene.entities.find((e) => e.id === entityId || e.name === entityId)
+          if (!ent) return false
+          const comp = ent.components.find((c) => c.type === 'worldUI')
+          if (!comp) return false
+          comp.enabled = Boolean(visible)
+          const obj = world.objects.get(ent.id)
+          if (obj) obj.visible = Boolean(visible)
+          worldUIRuntime.update()
+          return true
+        },
+        setSourceScreen: (entityId, screenId) => {
+          const ent = scene.entities.find((e) => e.id === entityId || e.name === entityId)
+          if (!ent) return false
+          const comp = ent.components.find((c) => c.type === 'worldUI')
+          if (!comp) return false
+          comp.sourceType = 'uiScreen'
+          comp.uiScreenId = String(screenId || '').trim()
+          worldUIRuntime.redraw(ent.id)
+          worldUIRuntime.update()
+          return true
+        },
+      },
     }
     lastApi = api
     if (c.type === 'eventGraph' || (c.type === 'rule' && c.asset)) {
@@ -2145,7 +2848,7 @@ export async function startGame(
     point.copy(playerPoint)
     node.parent?.worldToLocal(point)
     node.position.copy(point)
-    if (firstPerson) {
+    if (firstPerson && !xrRuntime.isActive()) {
       const targetEye = crouching ? eyeHeight * 0.62 : eyeHeight
       currentEyeHeight += (targetEye - currentEyeHeight) * Math.min(1, dt * 12)
       let sx = 0,
@@ -2160,7 +2863,7 @@ export async function startGame(
       }
       world.camera.position.set(playerPoint.x + sx, playerPoint.y + currentEyeHeight + sy, playerPoint.z)
     }
-    if (runner) {
+    if (runner && !xrRuntime.isActive()) {
       world.camera.position.set(playerPoint.x, playerPoint.y + 6, playerPoint.z + 7)
       world.camera.lookAt(new Vector3(playerPoint.x, 0, playerPoint.z - 2))
     }
@@ -2236,16 +2939,24 @@ export async function startGame(
     if (!busy && !ad && phase === 'playing') {
       elapsed += dt
       accumulator += dt
-      while (accumulator >= 1 / 60 && phase === 'playing' && !busy) {
-        accumulator -= 1 / 60
-        control(1 / 60)
-        physics?.step(1 / 60, contact)
-        for (const [id, others] of activeTriggers) {
-          for (const other of others) lifecycle.call('onTriggerStay', id, other, 1 / 60)
-        }
-        if (lastApi) { pluginHost.start(lastApi); pluginHost.fixedUpdate(1 / 60, lastApi) }
-        lifecycle.call('onFixedUpdate', undefined, 1 / 60)
-      }
+      kernel.clock.advance(
+        dt,
+        (fixedDt, stepIdx) => {
+          if (phase !== 'playing' || busy) return
+          accumulator = Math.max(0, accumulator - fixedDt)
+          control(fixedDt)
+          physics?.step(fixedDt, contact)
+          for (const [id, others] of activeTriggers) {
+            for (const other of others) lifecycle.call('onTriggerStay', id, other, fixedDt)
+          }
+          if (lastApi) { pluginHost.start(lastApi); pluginHost.fixedUpdate(fixedDt, lastApi) }
+          lifecycle.call('onFixedUpdate', undefined, fixedDt)
+          kernel.fixedStepAll(fixedDt, stepIdx)
+        },
+        (renderDt, alpha) => {
+          kernel.renderStepAll(renderDt, alpha)
+        },
+      )
       if (phase === 'playing' && !busy) {
         const fwd = cameraForward()
         audioEngine.updateListener(world.camera.position.toArray(), fwd.toArray())
@@ -2369,7 +3080,15 @@ export async function startGame(
         }
       }
     }
+    if (xrRuntime.isActive()) {
+      const hp = xrRuntime.getHeadPose()
+      world.camera.height = 0
+      if (world.camera.fov < 65) world.camera.fov = 75
+      world.camera.position.set(hp.position[0], hp.position[1], hp.position[2])
+      world.camera.rotation.set(hp.rotation[0], hp.rotation[1], hp.rotation[2])
+    }
     world.render()
+    worldUIRuntime.update()
     sample += Math.max(0, frameMs)
     frames++
     if (sample >= 500) {
@@ -2423,6 +3142,7 @@ export async function startGame(
     if (dialogueRuntime.isOpen()) dialogueRuntime.stop()
     sequencerPlayer.stop()
     pluginHost.dispose(lastApi)
+    kernel.disposeAll()
     lifecycle.clear()
     audioEngine.dispose()
     for (const group of subscriptions.values()) for (const off of group) off()
@@ -2434,6 +3154,7 @@ export async function startGame(
     events.clear()
     physics?.dispose()
     touchCtrl.dispose()
+    if (previewNetStatsTimer) globalThis.clearInterval(previewNetStatsTimer)
     net.disconnect()
     steam.dispose()
     overlay.dispose?.()
@@ -2469,3 +3190,8 @@ export async function startGame(
   }
 }
 export const launchGame = startGame
+
+export * from './hub'
+export * from './education'
+export * from './collab'
+export * from './contentPacks'

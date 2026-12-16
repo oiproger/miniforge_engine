@@ -39,6 +39,7 @@ export default function Assets({
     'All assets': [],
     Prefabs: ['prefab'],
     Materials: ['material', 'shader'],
+    Compute: ['compute'],
     Textures: ['texture'],
     Particles: ['particle'],
     'HTML UI': ['html'],

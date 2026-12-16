@@ -1,6 +1,6 @@
 [package]
 name = "miniforge"
-version = "3.0.3"
+version = "3.3.0"
 edition = "2021"
 description = "Miniforge Engine native WebView host"
 license = "MIT"

@@ -21,10 +21,13 @@ import {
   MoreHorizontal,
   Waves,
   Sparkles,
+  Monitor,
 } from 'lucide-react'
 import { getScene, reparentEntity, type Project, type Entity } from '../../../packages/project-schema/src'
+import type { CollabPeer } from '../../../packages/runtime/src'
 export function entityIcon(entity: Entity) {
   const n = entity.name.toLowerCase()
+  if (entity.components.some((c) => c.type === 'worldUI')) return Monitor
   if (entity.components.some((c) => c.type === 'camera')) return Camera
   if (entity.components.some((c) => c.type === 'water')) return Waves
   if (entity.components.some((c) => c.type === 'volumetric')) return Sparkles
@@ -44,8 +47,10 @@ type Props = {
   add: () => void
   context: (e: Entity, x: number, y: number) => void
   onDropAsset?: (assetId: string, targetId: string | undefined) => void
+  collabPeers?: CollabPeer[]
+  localPeerId?: string | null
 }
-export default function Hierarchy({ project, selection, select, change, add, context, onDropAsset }: Props) {
+export default function Hierarchy({ project, selection, select, change, add, context, onDropAsset, collabPeers, localPeerId }: Props) {
   const [search, query] = useState(''),
     [expanded, expand] = useState<string[]>([]),
     [open, show] = useState(true)
@@ -70,12 +75,23 @@ export default function Hierarchy({ project, selection, select, change, add, con
   function row(e: Entity, depth: number): React.ReactNode {
     const children = scene.entities.filter((x) => x.parent === e.id),
       opened = expanded.includes(e.id),
-      Icon = entityIcon(e)
+      Icon = entityIcon(e),
+      remoteSelectors = (collabPeers ?? []).filter(
+        (peer) =>
+          peer.peerId !== localPeerId &&
+          peer.selectedEntityId === e.id &&
+          (!peer.activeSceneId || peer.activeSceneId === scene.id),
+      )
     return (
       <div key={e.id}>
         <div
           className={'tree-row ' + (selection.includes(e.id) ? 'selected ' : '') + (!e.active ? 'off' : '')}
-          style={{ paddingLeft: 10 + depth * 13 }}
+          style={{
+            paddingLeft: 10 + depth * 13,
+            ...(remoteSelectors.length > 0
+              ? { boxShadow: `inset 2px 0 0 ${remoteSelectors[0].color}` }
+              : {}),
+          }}
           onClick={(ev) => select(e.id, ev.ctrlKey || ev.metaKey || ev.shiftKey)}
           onContextMenu={(ev) => {
             ev.preventDefault()
@@ -110,6 +126,39 @@ export default function Hierarchy({ project, selection, select, change, add, con
             }
           />
           <span>{e.name}</span>
+          {remoteSelectors.length > 0 && (
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 3,
+                marginLeft: 'auto',
+                marginRight: 4,
+              }}
+            >
+              {remoteSelectors.map((peer) => (
+                <span
+                  key={peer.peerId}
+                  title={`${peer.name} (${peer.role})`}
+                  style={{
+                    fontSize: 9,
+                    fontWeight: 700,
+                    lineHeight: '14px',
+                    padding: '0 4px',
+                    borderRadius: 999,
+                    background: peer.color,
+                    color: '#0b1120',
+                    maxWidth: 64,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {peer.name.slice(0, 8)}
+                </span>
+              ))}
+            </span>
+          )}
           <button
             className="tree-eye"
             title={'Toggle visibility of ' + e.name}

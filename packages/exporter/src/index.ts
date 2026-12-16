@@ -5,6 +5,17 @@ import { strToU8, strFromU8, zipSync, unzipSync } from 'fflate'
 import { parsePluginManifest, needsPhysics, validateProject, serializeProject, parseProject, type Project, type Entity } from '../../project-schema/src'
 import type { Profile } from '../../platform-sdk/src'
 import { projectIssues } from '../../project-schema/src/references'
+import {
+  applyCrossPlatformProfileToProject,
+  buildAppIconSvg,
+  buildCapacitorConfig,
+  buildServiceWorker,
+  buildVRLaunchGuide,
+  buildWebAppManifest,
+  isExtendedWebProfile,
+  type ExtendedWebProfile,
+} from './crossPlatform'
+export * from './crossPlatform'
 export type { Profile }
 export type Files = Record<string, Uint8Array>
 type RuntimeLoader = (file: string) => Promise<string>
@@ -79,7 +90,7 @@ function usedAssets(project: Project) {
   if (dynamic) {
     for (const asset of project.assets) if (asset.type === 'prefab') visit(asset.id)
   }
-  return project.assets.filter((a) => used.has(a.id) || a.type === 'db' || a.type === 'plugin' || (dynamic && a.type !== 'script'))
+  return project.assets.filter((a) => used.has(a.id) || a.type === 'db' || a.type === 'plugin' || a.type === 'compute' || (dynamic && a.type !== 'script'))
 }
 
 async function compileScript(name: string, source: string) {
@@ -154,20 +165,57 @@ async function prepare(project: Project, preview: boolean, read: RuntimeLoader) 
 
 export async function buildGame(
   project: Project,
-  profile: Profile = 'web',
+  profile: ExtendedWebProfile = 'web',
   read: RuntimeLoader = loadRuntime,
 ) {
-  if (!['web', 'yandex', 'poki'].includes(profile)) throw new Error('Invalid web export profile')
-  const { config, files, assetSizes, nativizedGraphs, graphFallbacks } = await prepare(project, false, read)
+  if (!isExtendedWebProfile(profile)) throw new Error('Invalid web export profile')
+  const isCrossPlatform = profile === 'pwa' || profile === 'mobile' || profile === 'vr' || profile === 'classroom-offline'
+  const effectiveProject = isCrossPlatform ? applyCrossPlatformProfileToProject(project, profile) : project
+  const runtimeBundleProfile: Profile = profile === 'yandex' || profile === 'poki' ? profile : 'web'
+  const { config, files, assetSizes, nativizedGraphs, graphFallbacks } = await prepare(effectiveProject, false, read)
+  const xpOpts = effectiveProject.settings?.crossPlatformExport || {}
+  const themeColor = xpOpts.pwaThemeColor || (profile === 'vr' ? '#7c3aed' : profile === 'classroom-offline' ? '#059669' : '#0ea5e9')
+  const bgColor = xpOpts.pwaBackgroundColor || '#0f172a'
+
+  const extraHead = isCrossPlatform
+    ? `<link rel="manifest" href="./manifest.webmanifest"><meta name="theme-color" content="${themeColor}"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">`
+    : ''
+  const mobileCss =
+    profile === 'mobile'
+      ? 'html,body{overscroll-behavior:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}body{padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}'
+      : ''
+  const swScript =
+    isCrossPlatform && xpOpts.offlineCacheEnabled !== false
+      ? `<script>if('serviceWorker' in navigator&&location.protocol!=='file:'){navigator.serviceWorker.register('./sw.js').catch(()=>{})}</script>`
+      : ''
+
   files['index.html'] = strToU8(
     head +
+      extraHead +
       '<title>' +
-      title(project.name) +
-      '</title><link rel="stylesheet" href="./game.css"></head><body><main id="game"></main><script type="module" src="./game.js"></script></body></html>',
+      title(effectiveProject.name) +
+      '</title><link rel="stylesheet" href="./game.css"></head><body><main id="game"></main><script type="module" src="./game.js"></script>' +
+      swScript +
+      '</body></html>',
   )
-  files['game.css'] = strToU8(css)
-  files['game.js'] = strToU8(await read(profile + '.js'))
+  files['game.css'] = strToU8(css + mobileCss)
+  files['game.js'] = strToU8(await read(runtimeBundleProfile + '.js'))
   files['project.json'] = strToU8(JSON.stringify(config))
+
+  if (isCrossPlatform) {
+    files['icon.svg'] = strToU8(buildAppIconSvg(effectiveProject.name, themeColor, bgColor))
+    files['manifest.webmanifest'] = strToU8(buildWebAppManifest(effectiveProject, profile, xpOpts))
+    if (profile === 'mobile') {
+      files['capacitor.config.json'] = strToU8(buildCapacitorConfig(effectiveProject, xpOpts))
+    }
+    if (profile === 'vr') {
+      files['vr-launch-guide.txt'] = strToU8(buildVRLaunchGuide(effectiveProject))
+    }
+    if (xpOpts.offlineCacheEnabled !== false) {
+      const precacheList = Object.keys(files)
+      files['sw.js'] = strToU8(buildServiceWorker(effectiveProject, profile, precacheList))
+    }
+  }
   const packed = zipSync(files, { level: 6 })
   const total = Object.values(files).reduce((n, f) => n + f.length, 0)
   const groups: Record<string, number> = {}

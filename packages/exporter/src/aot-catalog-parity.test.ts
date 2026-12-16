@@ -128,8 +128,72 @@ function createRecordingApi() {
       createLobby: recAsync('steam.createLobby', { id: 'lob-1' }),
       joinLobby: recAsync('steam.joinLobby', { id: 'lob-2' }),
       leaveLobby: recAsync('steam.leaveLobby', true),
+      isCloudEnabled: () => true,
       cloudWrite: recAsync('steam.cloudWrite', true),
+      cloudRead: recAsync('steam.cloudRead', '{"hp":100}'),
+      cloudDelete: recAsync('steam.cloudDelete', true),
+      listCloudFiles: recAsync('steam.listCloudFiles', ['save.json']),
+      readStat: recAsync('steam.readStat', 42),
+      writeStat: recAsync('steam.writeStat', true),
+      clearAchievement: recAsync('steam.clearAchievement', true),
+      queryAchievement: recAsync('steam.queryAchievement', true),
+      isDlcInstalled: recAsync('steam.isDlcInstalled', true),
+      clearRichPresence: recAsync('steam.clearRichPresence', undefined),
+      setLobbyData: recAsync('steam.setLobbyData', true),
       getPendingInvite: () => { calls.push(['steam.getPendingInvite']); return null },
+    },
+    compute: {
+      getBackend: () => { calls.push(['compute.getBackend']); return 'cpu-fallback' },
+      runAsset: recAsync('compute.runAsset', { durationMs: 1.25, backend: 'cpu-fallback', dispatch: [4, 1, 1], outputs: {} }),
+      setUniform: (a: string, n: string, v: number) => { calls.push(['compute.setUniform', a, n, v]); return true },
+      getUniform: () => 0,
+      resetAsset: (a: string) => { calls.push(['compute.resetAsset', a]); return true },
+      applyToScene: recAsync('compute.applyToScene', 16),
+      listAssets: () => [],
+      readBuffer: recAsync('compute.readBuffer', new Float32Array(0)),
+      writeBuffer: () => true,
+    },
+    xr: {
+      isActive: () => { calls.push(['xr.isActive']); return true },
+      getMode: () => { calls.push(['xr.getMode']); return 'desktop-emulator' },
+      enterVR: recAsync('xr.enterVR', 'desktop-emulator'),
+      exitVR: recAsync('xr.exitVR', undefined),
+      teleportTo: (t: [number, number, number]) => { calls.push(['xr.teleportTo', t]); return true },
+      setPanelText: (e: string, txt: string) => { calls.push(['xr.setPanelText', e, txt]) },
+      getController: (h: string) => {
+        calls.push(['xr.getController', h])
+        return { pose: { position: [0.3, 1.2, -0.4] }, trigger: 0.5, grip: 0.2, grabbedEntityId: 'box-1' }
+      },
+    },
+    lab: {
+      recordSample: (ch: string, v: number) => { calls.push(['lab.recordSample', ch, v]); return { t: 0.5, v } },
+      startRecording: (r?: boolean) => { calls.push(['lab.startRecording', Boolean(r)]) },
+      stopRecording: () => { calls.push(['lab.stopRecording']) },
+      addAnnotation: (lbl: string, ch?: string) => { calls.push(['lab.addAnnotation', lbl, ch ?? '']); return { id: 'ann-1', t: 0.5, label: lbl, channelId: ch } },
+      getStats: (ch: string) => { calls.push(['lab.getStats', ch]); return { channelId: ch, count: 4, current: 2.5, min: 1, max: 3, mean: 2.0, rms: 2.1, stdDev: 0.5, peakToPeak: 2 } },
+      isRecording: () => { calls.push(['lab.isRecording']); return true },
+      getTime: () => { calls.push(['lab.getTime']); return 1.25 },
+      setParameter: (k: string, v: number, e?: string) => { calls.push(['lab.setParameter', k, v, e ?? '']); return true },
+      resetExperiment: (e?: string) => { calls.push(['lab.resetExperiment', e ?? '']) },
+      loadPreset: (preset: string) => { calls.push(['lab.loadPreset', preset]); return true },
+    },
+    edu: {
+      completeTask: (id: string, note?: string) => { calls.push(['edu.completeTask', id, note ?? '']); return true },
+      reportMetric: (k: string, v: any) => { calls.push(['edu.reportMetric', k, v]) },
+      getProgress: () => { calls.push(['edu.getProgress']); return { scorePercent: 80, earnedPoints: 80, maxPoints: 100, passed: true } },
+      getScore: () => { calls.push(['edu.getScore']); return 80 },
+      isPassed: () => { calls.push(['edu.isPassed']); return true },
+    },
+    ui3d: {
+      setText: (e: string, w: string, t: string) => { calls.push(['ui3d.setText', e, w, t]); return true },
+      setValue: (e: string, w: string, v: any) => { calls.push(['ui3d.setValue', e, w, v]); return true },
+      getValue: (e: string, w: string) => { calls.push(['ui3d.getValue', e, w]); return 42 },
+      appendLog: (e: string, l: string, w?: string) => { calls.push(['ui3d.appendLog', e, l, w ?? '']); return true },
+      setVisible: (e: string, vis: boolean) => { calls.push(['ui3d.setVisible', e, vis]); return true },
+      setSourceScreen: (e: string, sid: string) => { calls.push(['ui3d.setSourceScreen', e, sid]); return true },
+    },
+    engine: {
+      setTimeScale: (scale: number) => { calls.push(['engine.setTimeScale', scale]); return scale },
     },
     net: {
       onRpc: (name: string, fn: (payload: any, sender: string) => void) => { calls.push(['net.onRpc', name]); rpcHandlers.set(name, fn); return () => {} },
@@ -287,6 +351,31 @@ function buildProbe(spec: GraphNodeSpec, configOverride?: GraphNode['config']): 
   if (spec.type === 'ui.createScreen') probe.inputs = { id: 'win_a', name: '', background: '', modal: false, openNow: true }
   if (spec.type === 'steam.joinLobby') probe.inputs = { lobbyId: 'lob-2' }
   if (spec.type === 'steam.createLobby') probe.inputs = { name: 'My Lobby', maxMembers: 4 }
+  if (spec.type === 'steam.isDlcInstalled') probe.inputs = { appId: 480 }
+  if (spec.type === 'compute.run') probe.inputs = { asset: 'particles3d', passes: 2 }
+  if (spec.type === 'compute.setUniform') probe.inputs = { asset: 'particles3d', name: 'dt', value: 0.016 }
+  if (spec.type === 'compute.reset') probe.inputs = { asset: 'particles3d' }
+  if (spec.type === 'compute.applyToScene') probe.inputs = { asset: 'particles3d', tag: 'compute_particle', binding: 1, scale: 4 }
+  if (spec.type === 'xr.enterVR') probe.inputs = { emulator: true }
+  if (spec.type === 'xr.teleport') probe.inputs = { target: [2, 0, -3] }
+  if (spec.type === 'xr.setPanelText') probe.inputs = { entity: 'panel-1', text: 'Ready' }
+  if (spec.type === 'xr.getControllerPose') probe.inputs = { hand: 'right' }
+  if (spec.type === 'lab.recordSample') probe.inputs = { channel: 'height_y', value: 3.14 }
+  if (spec.type === 'lab.startRecording') probe.inputs = { resetTime: true }
+  if (spec.type === 'lab.addAnnotation') probe.inputs = { label: 'Drop released', channel: 'height_y' }
+  if (spec.type === 'lab.getLatest') probe.inputs = { channel: 'height_y' }
+  if (spec.type === 'edu.completeTask') probe.inputs = { taskId: 'task-1', note: 'done' }
+  if (spec.type === 'edu.reportMetric') probe.inputs = { key: 'lab_verified', value: 1 }
+  if (spec.type === 'ui3d.setText') probe.inputs = { entity: 'self', widgetId: 'status', text: 'Online' }
+  if (spec.type === 'ui3d.setValue') probe.inputs = { entity: 'self', widgetId: 'slider_1', value: 75 }
+  if (spec.type === 'ui3d.appendLog') probe.inputs = { entity: 'self', line: 'Sample ok', widgetId: 'log_1' }
+  if (spec.type === 'ui3d.getValue') probe.inputs = { entity: 'self', widgetId: 'slider_1' }
+  if (spec.type === 'lab.setParameter') probe.inputs = { key: 'length', value: 2.5, entity: '' }
+  if (spec.type === 'lab.resetExperiment') probe.inputs = { entity: '' }
+  if (spec.type === 'lab.loadPreset') probe.inputs = { preset: 'archimedes' }
+  if (spec.type === 'ui3d.setVisible') probe.inputs = { entity: 'self', visible: false }
+  if (spec.type === 'ui3d.setSourceScreen') probe.inputs = { entity: 'self', screenId: 'menu' }
+  if (spec.type === 'engine.setTimeScale') probe.inputs = { scale: 0.5 }
   if (spec.type === 'net.connect') probe.inputs = { mode: 'client-server-ws', room: 'lobby-1', url: '' }
   if (spec.type === 'input.pointer' || spec.type === 'input.move' || spec.type === 'input.pressed') probe.inputs = {}
   return {
@@ -396,6 +485,13 @@ test('event source nodes subscribe and fire identically in interpreter and AOT',
     eventProbe('event.navArrived'),
     eventProbe('event.sequenceFinished'),
     eventProbe('event.steamLobbyInvite'),
+    eventProbe('event.onVRSessionStart'),
+    eventProbe('event.onVRSessionEnd'),
+    eventProbe('event.onXRGrab'),
+    eventProbe('event.onUI3DClick'),
+    eventProbe('event.onEduTaskCompleted'),
+    eventProbe('event.onEduPassed'),
+    eventProbe('event.onLabThreshold', { channel: 'temp_c', operator: '>=', threshold: 50, once: false }),
     eventProbe('event.click', undefined, ['onCreate', 'onPointerClick']),
     eventProbe('event.collision', undefined, ['onCreate', 'onCollisionEnter']),
     eventProbe('event.triggerEnter', undefined, ['onCreate', 'onTriggerEnter']),
@@ -421,6 +517,17 @@ test('event source nodes subscribe and fire identically in interpreter and AOT',
       else if (type === 'event.navArrived') api.fire('nav.arrived', { id: 'actor' })
       else if (type === 'event.sequenceFinished') api.fire('sequence.finished', { assetId: 'seq-1' })
       else if (type === 'event.steamLobbyInvite') api.fire('steam.lobbyInvite', { lobbyId: 'lob', friendId: 'fr' })
+      else if (type === 'event.onVRSessionStart') api.fire('xr.sessionStart', { mode: 'desktop-emulator' })
+      else if (type === 'event.onVRSessionEnd') api.fire('xr.sessionEnd', { previousMode: 'desktop-emulator' })
+      else if (type === 'event.onXRGrab') api.fire('xr.grab', { hand: 'right', entityId: 'beaker-1' })
+      else if (type === 'event.onUI3DClick') api.fire('ui3d.click', { entityId: 'screen-1', widgetId: 'btn_run', action: 'lab.toggleRecord', eventName: 'run' })
+      else if (type === 'event.onEduTaskCompleted') api.fire('edu.taskCompleted', { taskId: 't1', title: 'Measure pH', points: 25 })
+      else if (type === 'event.onEduPassed') api.fire('edu.assignmentPassed', { assignmentId: 'a1', scorePercent: 95, grade: 'A' })
+      else if (type === 'event.onLabThreshold') {
+        api.fire('lab.sample', { channelId: 'temp_c', t: 0.5, v: 42 })
+        api.fire('lab.sample', { channelId: 'temp_c', t: 1.0, v: 55 })
+        api.fire('lab.sample', { channelId: 'temp_c', t: 1.5, v: 60 })
+      }
     }
     const fired1 = await runWithFire('interp', probe, fire)
     const fired2 = await runWithFire('aot', probe, fire)
@@ -495,6 +602,12 @@ test('update loops, async completions and tween finished pins stay in parity', a
     mk('net.connect'),
     mk('net.hostLan', { room: 'r1', port: 9999 }),
     mk('net.discoverLan'),
+    mk('xr.enterVR'),
+    mk('xr.exitVR'),
+    mk('compute.run'),
+    mk('compute.setUniform'),
+    mk('compute.reset'),
+    mk('compute.applyToScene'),
     mk('steam.listLobbies'),
     mk('steam.inviteFriends'),
     mk('steam.relayStatus'),

@@ -160,6 +160,34 @@ function genPureOutput(ctx: ScopeCtx, node: GraphNode, pinId: string, depth: num
       return pinId === 'count' ? `${list}.length` : list
     }
     case 'steam.getUserName': return 'api.steam.getUser().name'
+    case 'compute.getBackend': return "(api.compute?.getBackend?.() ?? 'cpu-fallback')"
+    case 'xr.isActive':
+      return pinId === 'mode' ? "(api.xr?.getMode?.() ?? 'none')" : "Boolean(api.xr?.isActive?.())"
+    case 'xr.getControllerPose': {
+      const h = `(String(${g('hand', 'right')}) === 'left' ? 'left' : 'right')`
+      if (pinId === 'trigger') return `(api.xr?.getController?.(${h})?.trigger ?? 0)`
+      if (pinId === 'grip') return `(api.xr?.getController?.(${h})?.grip ?? 0)`
+      if (pinId === 'grabbed') return `(api.xr?.getController?.(${h})?.grabbedEntityId ?? '')`
+      return `((_c: any) => _c ? [..._c.pose.position] : [0, 0, 0])(api.xr?.getController?.(${h}))`
+    }
+    case 'lab.getLatest': {
+      const ch = `String(${g('channel', 'sensor_1')}).trim()`
+      if (pinId === 'mean') return `(api.lab?.getStats?.(${ch})?.mean ?? 0)`
+      if (pinId === 'count') return `(api.lab?.getStats?.(${ch})?.count ?? 0)`
+      return `(api.lab?.getStats?.(${ch})?.current ?? 0)`
+    }
+    case 'lab.isRecording':
+      return pinId === 'time' ? `(api.lab?.getTime?.() ?? 0)` : `Boolean(api.lab?.isRecording?.())`
+    case 'edu.getProgress':
+      if (pinId === 'score') return '(api.edu?.getProgress?.()?.earnedPoints ?? 0)'
+      if (pinId === 'passed') return 'Boolean(api.edu?.getProgress?.()?.passed)'
+      return '(api.edu?.getProgress?.()?.scorePercent ?? 0)'
+    case 'edu.isPassed':
+      return 'Boolean(api.edu?.isPassed?.())'
+    case 'edu.getScore':
+      return '(api.edu?.getScore?.() ?? 0)'
+    case 'ui3d.getValue':
+      return `((_id: string, _w: string) => _id && _w ? api.ui3d?.getValue?.(_id, _w) : undefined)(${eid('entity')}, String(${g('widgetId', '')}).trim())`
     case 'net.getEntityVar': return `api.net.getEntityVar(${eid('id')}, String(${g('key', 'hp')}), ${g('fallback', 0)})`
     case 'net.isHost': return 'api.net.isHost()'
     case 'net.peerId': return 'api.net.peerId()'
@@ -589,7 +617,101 @@ ${next('failed', indent + '  ')}${indent}  }); }
     case 'steam.leaveLobby':
       return `${indent}api.net.disconnect();\n` + complete(`api.steam.leaveLobby().then(() => true)`)
     case 'steam.cloudSave':
-      return complete(`(String(${g('filename', 'save.json')}).trim() ? api.steam.cloudWrite(String(${g('filename', 'save.json')}).trim(), String(${g('data', '{}')})) : Promise.reject(new Error('Missing Steam Cloud filename')))`)
+      return complete(`((_fn: string, _data: string) => !_fn ? Promise.reject(new Error('Missing Steam Cloud filename')) : api.steam.isCloudEnabled && !api.steam.isCloudEnabled() ? Promise.reject(new Error('Steam Cloud disabled in project settings')) : api.steam.cloudWrite(_fn, _data))(String(${g('filename', 'save.json')}).trim(), String(${g('data', '{}')}))`)
+    case 'steam.cloudRead':
+      return complete(`((_fn: string) => !_fn ? Promise.reject(new Error('Missing Steam Cloud filename')) : api.steam.isCloudEnabled && !api.steam.isCloudEnabled() ? Promise.reject(new Error('Steam Cloud disabled in project settings')) : api.steam.cloudRead(_fn).then((d: any) => { if (typeof d !== 'string') throw new Error('Steam Cloud read failed: ' + _fn); return d }))(String(${g('filename', 'save.json')}).trim())`, `((r: any) => typeof r === 'string')`)
+    case 'steam.cloudDelete':
+      return complete(`((_fn: string) => !_fn ? Promise.reject(new Error('Missing Steam Cloud filename')) : api.steam.isCloudEnabled && !api.steam.isCloudEnabled() ? Promise.reject(new Error('Steam Cloud disabled in project settings')) : api.steam.cloudDelete(_fn))(String(${g('filename', 'save.json')}).trim())`)
+    case 'steam.listCloudFiles':
+      return complete(`(api.steam.isCloudEnabled && !api.steam.isCloudEnabled() ? Promise.reject(new Error('Steam Cloud disabled in project settings')) : api.steam.listCloudFiles())`, `((r: any) => Array.isArray(r))`)
+    case 'steam.readStat':
+      return complete(`((_n: string, _fp: boolean) => !_n ? Promise.reject(new Error('Missing Steam stat name')) : api.steam.readStat(_n, _fp).then((val: any) => { if (typeof val !== 'number' || Number.isNaN(val)) throw new Error('Steam stat read failed: ' + _n); return val }))(String(${g('name', 'kills')}).trim(), Boolean(${g('floatingPoint', false)}))`, `((r: any) => typeof r === 'number' && !Number.isNaN(r))`)
+    case 'steam.writeStat':
+      return complete(`((_n: string, _v: number, _fp: boolean) => !_n ? Promise.reject(new Error('Missing Steam stat name')) : Number.isNaN(_v) ? Promise.reject(new Error('Invalid Steam stat value')) : api.steam.writeStat(_n, _v, _fp))(String(${g('name', 'kills')}).trim(), Number(${g('value', 0)}), Boolean(${g('floatingPoint', false)}))`)
+    case 'steam.clearAchievement':
+      return complete(`((_id: string) => _id ? api.steam.clearAchievement(_id) : Promise.reject(new Error('Missing Steam achievement ID')))(String(${g('id', '')}).trim())`)
+    case 'steam.queryAchievement':
+      return complete(`((_id: string) => _id ? api.steam.queryAchievement(_id) : Promise.reject(new Error('Missing Steam achievement ID')))(String(${g('id', '')}).trim())`, `((r: any) => typeof r === 'boolean')`)
+    case 'steam.isDlcInstalled':
+      return complete(`((_aid: number) => Number.isInteger(_aid) && _aid > 0 ? api.steam.isDlcInstalled(_aid) : Promise.reject(new Error('Invalid Steam DLC AppID')))(Number(${g('appId', 0)}))`, `((r: any) => typeof r === 'boolean')`)
+    case 'steam.clearRichPresence':
+      return `${indent}void api.steam.clearRichPresence();
+` + next()
+    case 'steam.setLobbyData':
+      return complete(`((_k: string, _v: string) => _k ? api.steam.setLobbyData(_k, _v) : Promise.reject(new Error('Missing Steam lobby data key')))(String(${g('key', 'map')}).trim(), String(${g('value', '')}))`)
+    case 'compute.run':
+      return complete(`((_a: string, _p: number) => _a && api.compute ? api.compute.runAsset(_a, undefined, Math.max(1, Math.round(_p || 1))).then((r: any) => r.durationMs) : Promise.reject(new Error('Missing compute asset ID or name')))(String(${g('asset', '')}).trim(), Number(${g('passes', 1)}))`, `((r: any) => typeof r === 'number' && !Number.isNaN(r))`)
+    case 'compute.setUniform':
+      return complete(`((_a: string, _n: string, _v: number) => _a && _n && api.compute && !Number.isNaN(_v) ? Promise.resolve(api.compute.setUniform(_a, _n, _v)).then(() => true) : Promise.reject(new Error('Invalid compute uniform arguments')))(String(${g('asset', '')}).trim(), String(${g('name', 'dt')}).trim(), Number(${g('value', 0)}))`)
+    case 'compute.reset':
+      return complete(`((_a: string) => _a && api.compute ? Promise.resolve(api.compute.resetAsset(_a)).then(() => true) : Promise.reject(new Error('Missing compute asset ID or name')))(String(${g('asset', '')}).trim())`)
+    case 'compute.applyToScene':
+      return complete(`((_a: string, _t: string, _b: number, _s: number) => _a && api.compute ? api.compute.applyToScene(_a, { tag: _t || 'compute_particle', binding: Number.isFinite(_b) ? _b : 1, scale: _s || 4 }) : Promise.reject(new Error('Missing compute asset ID or name')))(String(${g('asset', '')}).trim(), String(${g('tag', 'compute_particle')}).trim(), Number(${g('binding', 1)}), Number(${g('scale', 4)}))`, `((r: any) => typeof r === 'number' && !Number.isNaN(r))`)
+    case 'xr.enterVR':
+      return complete(`((_emu: boolean) => api.xr ? api.xr.enterVR({ emulator: _emu }) : Promise.reject(new Error('XR subsystem unavailable')))(Boolean(${g('emulator', true)}))`, `((r: any) => typeof r === 'string' && r !== 'none')`)
+    case 'xr.exitVR':
+      return complete(`(api.xr ? api.xr.exitVR().then(() => true) : Promise.reject(new Error('XR subsystem unavailable')))`)
+    case 'xr.teleport':
+      return `${indent}{ const _t: any = ${g('target', [0, 0, 0])}; api.xr?.teleportTo?.(Array.isArray(_t) ? [Number(_t[0]) || 0, Number(_t[1]) || 0, Number(_t[2]) || 0] : [0, 0, 0]); }
+` + next()
+    case 'xr.setPanelText':
+      return `${indent}{ const _e = String(${g('entity', '')}).trim(); if (_e) api.xr?.setPanelText?.(_e, String(${g('text', '')})); }
+` + next()
+    case 'lab.recordSample':
+      return `${indent}{ const _ch = String(${g('channel', 'sensor_1')}).trim(); const _v = Number(${g('value', 0)}); if (_ch && Number.isFinite(_v)) api.lab?.recordSample?.(_ch, _v); }
+` + next()
+    case 'lab.startRecording':
+      return `${indent}api.lab?.startRecording?.(Boolean(${g('resetTime', false)}));
+` + next()
+    case 'lab.stopRecording':
+      return `${indent}api.lab?.stopRecording?.();
+` + next()
+    case 'lab.addAnnotation':
+      return `${indent}{ const _ch = String(${g('channel', '')}).trim() || undefined; api.lab?.addAnnotation?.(String(${g('label', 'Event')}), _ch); }
+` + next()
+    case 'lab.setParameter': {
+      const out = v('ok')
+      return `${indent}const ${out} = ((_k: string, _v: number, _rawE: string) => Boolean(_k && Number.isFinite(_v) && api.lab?.setParameter?.(_k, _v, _rawE ? _eid(_rawE) : undefined)))(String(${g('key', '')}).trim(), Number(${g('value', 0)}), String(${g('entity', '')}).trim());
+` + next()
+    }
+    case 'lab.resetExperiment':
+      return `${indent}{ const _rawE = String(${g('entity', '')}).trim(); api.lab?.resetExperiment?.(_rawE ? _eid(_rawE) : undefined); }
+` + next()
+    case 'lab.loadPreset': {
+      const out = v('ok')
+      return `${indent}const ${out} = ((_p: string) => Boolean(_p && api.lab?.loadPreset?.(_p)))(String(${g('preset', '')}).trim());
+` + next()
+    }
+    case 'edu.completeTask':
+      return `${indent}{ const _tid = String(${g('taskId', '')}).trim(); const _n = String(${g('note', '')}).trim() || undefined; if (_tid) api.edu?.completeTask?.(_tid, _n); }
+` + next()
+    case 'edu.reportMetric':
+      return `${indent}{ const _k = String(${g('key', '')}).trim(); const _v = ${g('value', 0)}; if (_k) api.edu?.reportMetric?.(_k, typeof _v === 'boolean' || typeof _v === 'string' ? _v : Number(_v) || 0); }
+` + next()
+    case 'ui3d.setText':
+      return `${indent}{ const _id = _eid(${g('entity', '')}); const _w = String(${g('widgetId', '')}).trim(); if (_id && _w) api.ui3d?.setText?.(_id, _w, String(${g('text', '')})); }
+` + next()
+    case 'ui3d.setValue':
+      return `${indent}{ const _id = _eid(${g('entity', '')}); const _w = String(${g('widgetId', '')}).trim(); if (_id && _w) api.ui3d?.setValue?.(_id, _w, ${g('value', 0)}); }
+` + next()
+    case 'ui3d.appendLog':
+      return `${indent}{ const _id = _eid(${g('entity', '')}); const _w = String(${g('widgetId', '')}).trim() || undefined; if (_id) api.ui3d?.appendLog?.(_id, String(${g('line', '')}), _w); }
+` + next()
+    case 'ui3d.setVisible': {
+      const out = v('ok')
+      return `${indent}const ${out} = ((_id: string, _vis: boolean) => Boolean(_id && api.ui3d?.setVisible?.(_id, _vis)))(_eid(${g('entity', '')}), Boolean(${g('visible', true)}));
+` + next()
+    }
+    case 'ui3d.setSourceScreen': {
+      const out = v('ok')
+      return `${indent}const ${out} = ((_id: string, _sid: string) => Boolean(_id && _sid && api.ui3d?.setSourceScreen?.(_id, _sid)))(_eid(${g('entity', '')}), String(${g('screenId', '')}).trim());
+` + next()
+    }
+    case 'engine.setTimeScale': {
+      const out = v('scale')
+      return `${indent}const ${out} = ((_s: number) => { const _safe = Number.isFinite(_s) ? _s : 1; const _res = api.engine?.setTimeScale?.(_safe); return typeof _res === 'number' && Number.isFinite(_res) ? _res : _safe; })(Number(${g('scale', 1)}));
+` + next()
+    }
     case 'net.hostLan':
       return complete(`api.net.hostLan({ room: String(${g('room', 'lobby-1')}), port: Number(${g('port', 8765)}) || 8765 })`)
     case 'net.sendChat':
@@ -696,7 +818,14 @@ export function compileEventGraphToScript(graph: EventGraphData, assetName: stri
     'steam.listLobbies': ['result', 'error'], 'steam.inviteFriends': ['result', 'error'],
     'steam.relayStatus': ['result', 'error'], 'steam.createLobby': ['result', 'error'],
     'steam.joinLobby': ['result', 'error'], 'steam.leaveLobby': ['result', 'error'],
-    'steam.cloudSave': ['result', 'error'],
+    'steam.cloudSave': ['result', 'error'], 'steam.cloudRead': ['result', 'error'],
+    'steam.cloudDelete': ['result', 'error'], 'steam.listCloudFiles': ['result', 'error'],
+    'steam.readStat': ['result', 'error'], 'steam.writeStat': ['result', 'error'],
+    'steam.clearAchievement': ['result', 'error'], 'steam.queryAchievement': ['result', 'error'],
+    'steam.isDlcInstalled': ['result', 'error'], 'steam.setLobbyData': ['result', 'error'],
+    'compute.run': ['result', 'error'], 'compute.setUniform': ['result', 'error'],
+    'compute.reset': ['result', 'error'], 'compute.applyToScene': ['result', 'error'],
+    'xr.enterVR': ['result', 'error'], 'xr.exitVR': ['result', 'error'],
   }
   const hasRandom = graph.nodes.some((node) => node.type === 'math.random')
   // Each event node gets its own execution scope; continuations capture that scope.
@@ -756,6 +885,33 @@ ${body}${indent}}
       const ctx = makeCtx([[n.id + ':peerId', 'peerId']])
       const body = emitNode(ctx, n, 'exec', '        ')
       customSubs += `      _unsubs.push(api.net.onPeerLeave((peerId: string) => {\n        if (_dead) return;\n${body}      }));\n`
+      continue
+    }
+    if (n.type === 'event.onLabThreshold') {
+      const ch = String(n.inputs?.channel ?? '').trim()
+      const op = String(n.inputs?.operator ?? '>=')
+      const threshold = Number(n.inputs?.threshold ?? 1)
+      const once = Boolean(n.inputs?.once ?? false)
+      const ctx = makeCtx([
+        [n.id + ':channel', '_sampleCh'],
+        [n.id + ':value', '_v'],
+        [n.id + ':time', '_t'],
+      ])
+      const body = emitNode(ctx, n, 'exec', '          ')
+      customSubs += `      { let _prevMet = false; let _firedOnce = false; const _ch = ${lit(ch)}; const _op = ${lit(op)}; const _th = ${Number.isFinite(threshold) ? threshold : 1}; const _once = ${once ? 'true' : 'false'}; _unsubs.push(api.events.on('lab.sample', (_payload: any) => {
+        if (_dead || (_once && _firedOnce) || !_payload || typeof _payload !== 'object') return;
+        const _sampleCh = String(_payload.channelId ?? '');
+        if (_ch && _sampleCh !== _ch) return;
+        const _v = Number(_payload.v);
+        if (!Number.isFinite(_v) || !Number.isFinite(_th)) return;
+        const _met = _op === '>' ? _v > _th : _op === '<=' ? _v <= _th : _op === '<' ? _v < _th : _op === '==' ? Math.abs(_v - _th) <= 1e-6 : _v >= _th;
+        const _shouldFire = _met && !_prevMet;
+        _prevMet = _met;
+        if (!_shouldFire) return;
+        _firedOnce = true;
+        const _t = Number(_payload.t ?? 0);
+${body}      })); }
+`
       continue
     }
     if (n.type !== 'event.custom') continue
@@ -900,7 +1056,17 @@ const aotNodeTypes = new Set([
   'entity.getChildren', 'entity.hasComponent', 'entity.getComponentProp', 'entity.setComponentProp',
   'entity.setParent', 'entity.setScale',
   'steam.getUserName', 'steam.unlockAchievement', 'steam.setRichPresence', 'steam.listLobbies', 'steam.inviteFriends',
-  'steam.relayStatus', 'steam.createLobby', 'steam.joinLobby', 'steam.leaveLobby', 'steam.cloudSave', 'steam.pendingInvite',
+  'steam.relayStatus', 'steam.createLobby', 'steam.joinLobby', 'steam.leaveLobby', 'steam.cloudSave', 'steam.cloudRead',
+  'steam.cloudDelete', 'steam.listCloudFiles', 'steam.readStat', 'steam.writeStat', 'steam.clearAchievement',
+  'steam.queryAchievement', 'steam.isDlcInstalled', 'steam.clearRichPresence', 'steam.setLobbyData', 'steam.pendingInvite',
+  'compute.run', 'compute.setUniform', 'compute.reset', 'compute.applyToScene', 'compute.getBackend',
+  'xr.enterVR', 'xr.exitVR', 'xr.teleport', 'xr.setPanelText', 'xr.isActive', 'xr.getControllerPose',
+  'event.onLabThreshold',
+  'lab.recordSample', 'lab.startRecording', 'lab.stopRecording', 'lab.addAnnotation', 'lab.getLatest', 'lab.isRecording',
+  'lab.setParameter', 'lab.resetExperiment', 'lab.loadPreset',
+  'edu.completeTask', 'edu.reportMetric', 'edu.getProgress', 'edu.isPassed', 'edu.getScore',
+  'ui3d.setText', 'ui3d.setValue', 'ui3d.appendLog', 'ui3d.getValue', 'ui3d.setVisible', 'ui3d.setSourceScreen',
+  'engine.setTimeScale',
   'net.getEntityVar', 'net.isHost', 'net.peerId', 'net.playerCount', 'net.getSyncedField', 'net.setSyncedField',
   'net.status', 'net.discoverLan', 'net.hostLan', 'net.sendChat', 'net.setEntityVar', 'net.sendRpc',
   'net.connect', 'net.disconnect',

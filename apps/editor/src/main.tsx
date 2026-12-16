@@ -1,14 +1,36 @@
 import { dbNameProblem } from '../../../packages/project-schema/src'
-import { Database } from 'lucide-react'
+import { BookOpen, Cpu, Database, FlaskConical, GraduationCap, School, Sliders, Glasses } from 'lucide-react'
 import { ExportSettingsPanel } from './ExportSettings'
 import { SceneProfiler } from './SceneProfiler'
 import { ScatterBrushPanel, DEFAULT_SCATTER_BRUSH } from './ScatterBrush'
 import { InputManager } from './InputManager'
 import { MultiplayerStudio } from './MultiplayerStudio'
 import { SteamStudio } from './SteamStudio'
+import { EngineV4Modal } from './EngineV4Modal'
+import { ComputeStudio } from './ComputeStudio'
+import { XRStudio } from './XRStudio'
+import { LabStudio } from './LabStudio'
+import { EducationStudio } from './EducationStudio'
+import { ClassroomHubModal } from './ClassroomHubModal'
+import { CollabPacksModal } from './CollabPacksModal'
+import {
+  CollabSession,
+  applyEntityDelta,
+  computeEntityDelta,
+  type CollabPeer,
+  type CollabRole,
+} from '../../../packages/runtime/src'
+import {
+  DEFAULT_COLLABORATION_SETTINGS,
+  migrateProjectToV4,
+  type SceneComment,
+} from '../../../packages/project-schema/src'
+import { LabKitPanel } from './LabKitPanel'
+import { LAB_BLUEPRINTS, spawnLabBlueprint, type LabBlueprintId } from './labBlueprints'
+import { I18nRegistry, type EditorMode, type PerformanceProfileId } from '../../../packages/project-schema/src'
 import { ProjectHub } from './ProjectHub'
 import { collectEditorPluginActions } from './editorPlugins'
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useRef, useState , useMemo } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Anvil,
@@ -110,7 +132,7 @@ import { createTemplate, freshTemplate } from '../../../templates'
 import { SceneViewport, type TerrainBrushConfig, type ScatterBrushConfig, type ViewportApi, type ViewportCommandKind } from '../../../packages/editor-tools/src'
 import { CommandPalette, type EditorCommand } from './CommandPalette'
 import { findScriptRefInLine } from './consoleLinks'
-import { buildGame, previewGame, exportProject, importProject, canLaunchSteamPreview } from '../../../packages/exporter/src'
+import { buildGame, previewGame, exportProject, importProject, canLaunchSteamPreview, validateExportTarget } from '../../../packages/exporter/src'
 import { projectIssues, type ProjectIssue } from '../../../packages/project-schema/src/references'
 import { Inspector } from './Inspector'
 import Authoring from './Authoring'
@@ -125,9 +147,13 @@ import './style.css'
 type Icon = typeof Box
 type MenuItem = [string, () => void, Icon?, string?]
 type Tool = 'select' | 'translate' | 'rotate' | 'scale'
-type Profile = 'web' | 'yandex' | 'poki' | 'windows' | 'macos' | 'linux'
+type Profile = 'web' | 'pwa' | 'mobile' | 'vr' | 'classroom-offline' | 'yandex' | 'poki' | 'windows' | 'macos' | 'linux'
 const profiles: Record<Profile, string> = {
-  web: 'Web Standalone',
+  web: 'Web Standalone (HTML5 ZIP)',
+  pwa: 'Web / PWA (Offline Installable App)',
+  mobile: 'Mobile / Touch (PWA + Capacitor Android/iOS)',
+  vr: 'VR / WebXR (Quest / Pico / PCVR)',
+  'classroom-offline': 'Offline Classroom Lab (PWA + Edu HUD)',
   yandex: 'Yandex Games',
   poki: 'Poki',
   windows: 'Windows · Tauri build project (.exe)',
@@ -142,6 +168,7 @@ const tools: [Tool, Icon, string][] = [
 ]
 const docks: [string, Icon][] = [
   ['Assets', PackageOpen],
+  ['Lab Kit', FlaskConical],
   ['Console', Terminal],
   ['Scripts', Code2],
   ['Build', Hammer],
@@ -171,6 +198,7 @@ const geometries = [
   '3D Billboard',
   '3D Decal',
   'NavGrid Zone',
+  '3D UI',
 ]
 function bytes(n: number) {
   return n > 1e6 ? (n / 1e6).toFixed(2) + ' MB' : (n / 1024).toFixed(1) + ' KB'
@@ -212,6 +240,21 @@ function App() {
   const [showInputManager, setShowInputManager] = useState(false)
   const [showMultiplayer, setShowMultiplayer] = useState(false)
   const [showSteam, setShowSteam] = useState(false)
+  const [showEngineV4, setShowEngineV4] = useState(false)
+  const [showComputeStudio, setShowComputeStudio] = useState(false)
+  const [showXRStudio, setShowXRStudio] = useState(false)
+  const [showLabStudio, setShowLabStudio] = useState(false)
+  const [showEduStudio, setShowEduStudio] = useState(false)
+  const [showClassroomHub, setShowClassroomHub] = useState(false)
+  const [showCollabPacks, setShowCollabPacks] = useState(false)
+  const editorLang = String(p.settings?.language || 'en').startsWith('ru') ? 'ru' : 'en'
+  const editorI18n = useMemo(() => new I18nRegistry(editorLang), [editorLang])
+  const editorMode: EditorMode = p.settings?.editorMode === 'beginner' || p.settings?.editorMode === 'advanced' ? p.settings.editorMode : 'professional'
+  const activePerfProfile: PerformanceProfileId = p.settings?.performance?.profile || 'balanced'
+  const activeResScale = Math.round(Number(p.settings?.performance?.resolutionScale ?? (activePerfProfile === 'low' ? 0.65 : activePerfProfile === 'vr' ? 0.9 : 1)) * 100)
+  useEffect(() => {
+    if (editorMode === 'beginner' && tab === 'script') setTab('scene')
+  }, [editorMode, tab])
   const [nativeSteamPreview, setNativeSteamPreview] = useState(false)
   const [scatterBrush, setScatterBrush] = useState<ScatterBrushConfig>(DEFAULT_SCATTER_BRUSH)
   const [focusUiId, setFocusUiId] = useState<string>()
@@ -246,6 +289,84 @@ function App() {
     say(s)
     setLogs((l) => [...l.slice(-150), s])
   }
+  const collabSessionRef = useRef<CollabSession | null>(null)
+  const [collabConnected, setCollabConnected] = useState(false)
+  const [collabPeers, setCollabPeers] = useState<CollabPeer[]>([])
+  const [collabModalTab, setCollabModalTab] = useState<'packs' | 'collab' | 'diff'>('packs')
+
+  function connectCollab(opts: { roomId: string; displayName: string; role: CollabRole; relayUrl: string }) {
+    collabSessionRef.current?.disconnect()
+    const session = new CollabSession({
+      roomId: opts.roomId,
+      name: opts.displayName,
+      role: opts.role,
+      relayUrl: opts.relayUrl.trim() || undefined,
+      onPeersChange: (list) => setCollabPeers(list),
+      onRemoteComment: (remoteCmt: SceneComment) => {
+        const cur = structuredClone(live.current)
+        const cfg = cur.settings.collaboration || { ...DEFAULT_COLLABORATION_SETTINGS, comments: [] }
+        if (!cfg.comments.some((c: SceneComment) => c.id === remoteCmt.id)) {
+          cfg.comments = [remoteCmt, ...cfg.comments]
+          cur.settings.collaboration = cfg
+          live.current = cur
+          setP(cur)
+          note(`New scene comment from ${remoteCmt.authorName}`)
+        }
+      },
+      onRemoteEntityDelta: (delta, authorName) => {
+        const updated = applyEntityDelta(live.current, delta)
+        live.current = updated
+        setP(updated)
+        if (delta.upserted.length || delta.removedIds.length) {
+          note(`Synced ${delta.upserted.length + delta.removedIds.length} entity change(s) from ${authorName}`)
+        }
+      },
+      onRemoteProjectSync: (remoteProj, authorName) => {
+        const nextProj = migrateProjectToV4(remoteProj)
+        live.current = nextProj
+        setP(nextProj)
+        setHistory([])
+        setFuture([])
+        sel([])
+        note(`Synced project snapshot from ${authorName}`)
+      },
+    })
+    session.connect()
+    session.broadcastPresence(getScene(live.current).id, selection[0] ?? null)
+    collabSessionRef.current = session
+    setCollabConnected(true)
+    setCollabPeers(session.getPeers())
+    patch((draft) => {
+      draft.settings.collaboration = {
+        ...DEFAULT_COLLABORATION_SETTINGS,
+        ...(draft.settings.collaboration || {}),
+        roomId: opts.roomId,
+        displayName: opts.displayName,
+        role: opts.role,
+        relayUrl: opts.relayUrl,
+      }
+    }, 'Update Collaboration Room')
+  }
+
+  function disconnectCollab() {
+    collabSessionRef.current?.disconnect()
+    collabSessionRef.current = null
+    setCollabConnected(false)
+    setCollabPeers([])
+  }
+
+  useEffect(() => {
+    return () => {
+      collabSessionRef.current?.disconnect()
+      collabSessionRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!collabConnected || !collabSessionRef.current) return
+    collabSessionRef.current.broadcastPresence(scene.id, selected)
+  }, [collabConnected, scene.id, selected])
+
   function change(next: Project, label = 'Edit') {
     if (next === p) return
     const before = live.current
@@ -255,6 +376,10 @@ function App() {
     setRedoLabels([])
     setFuture([])
     setP(next)
+    if (collabSessionRef.current?.isConnected()) {
+      const delta = computeEntityDelta(before, next, next.activeScene)
+      if (delta) collabSessionRef.current.broadcastEntityDelta(delta)
+    }
   }
   function patch(fn: (p: Project) => void, label?: string) {
     const n = structuredClone(p)
@@ -751,6 +876,29 @@ function App() {
           pixelated: false,
         })
       if (kind === 'NavGrid Zone') e.components.push(makeNavZone())
+      if (kind === '3D UI') {
+        e.transform.position = [0, 1.6, 0]
+        e.transform.scale = [2.2, 1.4, 0.06]
+        const firstHtml = n.assets.find((a) => a.type === 'html')
+        const firstScreen = (n.screens || [])[0]
+        e.components.push({ type: 'mesh', shape: 'box', color: '#0f172a' })
+        e.components.push({
+          type: 'worldUI',
+          sourceType: firstHtml ? 'html' : firstScreen ? 'uiScreen' : 'html',
+          htmlAssetId: firstHtml?.id || '',
+          uiScreenId: firstScreen?.id || 'playing',
+          uiElementId: (n.ui || [])[0]?.id || '',
+          title: '3D UI',
+          width: 1,
+          height: 1,
+          resolutionW: 640,
+          resolutionH: 480,
+          opacity: 1,
+          interactive: true,
+          scrollable: true,
+          billboard: false,
+        })
+      }
       getScene(n).entities.push(e)
       select(e.id)
     })
@@ -802,6 +950,11 @@ function App() {
     })
   }
   function manage(a: Asset, x: number, y: number) {
+    const templateAssetsLocked = Boolean(
+      p.settings.classroom?.enabled &&
+      p.settings.classroom?.role === 'student' &&
+      p.settings.classroom?.lockTemplateAssets,
+    )
     menuAt({
       x,
       y,
@@ -820,6 +973,10 @@ function App() {
         [
           'Rename',
           () => {
+            if (templateAssetsLocked) {
+              note('Template assets are locked in Student Classroom mode')
+              return
+            }
             const name = prompt('Asset name', a.name)?.trim()
             if (name) {
               const problem = a.type === 'db' ? dbNameProblem(p.assets, a.id, name) : ''
@@ -834,6 +991,10 @@ function App() {
         [
           'Delete',
           () => {
+            if (templateAssetsLocked) {
+              note('Template assets are locked in Student Classroom mode')
+              return
+            }
             const other = { ...p, assets: p.assets.filter((o) => o.id !== a.id) }
             if (JSON.stringify(other).includes(a.id)) {
               note('This asset is in use')
@@ -902,6 +1063,7 @@ function App() {
     ['New prefab', () => edit('new-prefab'), Box],
     ['New material', () => edit('new-material'), CircleDot],
     ['New shader', () => edit('new-shader'), Code2],
+    ['New Compute Shader (3D/2D)', () => edit('new-compute'), Cpu],
     ['New procedural texture', () => edit('new-texture'), Image],
     ['New 3D particle', () => edit('new-particle'), Flame],
     ['New HTML widget', () => edit('new-html'), PanelTop],
@@ -1018,6 +1180,7 @@ function App() {
     { id: 'restart', label: 'Restart preview', hint: 'Shift R', run: restartPreview },
     { id: 'stop', label: 'Stop preview', run: stop },
     { id: 'dock-assets', label: 'Open dock: Assets', run: () => setDock('Assets') },
+    { id: 'dock-lab-kit', label: 'Open dock: Lab Kit (Drag & Drop 3D Labs)', run: () => setDock('Lab Kit') },
     { id: 'dock-console', label: 'Open dock: Console', run: () => setDock('Console') },
     { id: 'dock-scripts', label: 'Open dock: Scripts', run: () => setDock('Scripts') },
     { id: 'dock-build', label: 'Open dock: Build', run: () => setDock('Build') },
@@ -1035,6 +1198,13 @@ function App() {
     { id: 'input', label: 'Input, Gamepad & Touch', run: () => setShowInputManager(true) },
     { id: 'multiplayer', label: 'Multiplayer & Net Debugger', run: () => setShowMultiplayer(true) },
     { id: 'steam', label: 'Steamworks & Debug Panel', run: () => setShowSteam(true) },
+    { id: 'engine-v4', label: 'Engine 4.0 Settings & Capabilities', keywords: 'performance security sandbox capabilities i18n simulation', run: () => setShowEngineV4(true) },
+    { id: 'compute-studio', label: 'Compute Studio (WebGPU / Simulations)', keywords: 'webgpu wgsl compute nbody heat wave simulation', run: () => setShowComputeStudio(true) },
+    { id: 'xr-studio', label: editorI18n.t('xr.studio'), keywords: 'vr xr webxr headset emulator teleport grab panel', run: () => setShowXRStudio(true) },
+    { id: 'lab-studio', label: editorI18n.t('lab.studio'), keywords: 'lab virtual laboratory oscilloscope sensor physics csv json experiment', run: () => setShowLabStudio(true) },
+    { id: 'edu-studio', label: editorI18n.t('edu.studio'), keywords: 'education assignment task lesson quiz grade report student beginner', run: () => setShowEduStudio(true) },
+    { id: 'classroom-hub', label: editorI18n.t('hub.title'), keywords: 'classroom school university hub template submission gradebook offline roster', run: () => setShowClassroomHub(true) },
+    { id: 'collab-packs', label: editorI18n.t('collab.title'), keywords: 'collaboration comments diff physics chemistry 7 8 9 10 11 packs curriculum mfpack', run: () => setShowCollabPacks(true) },
     { id: 'profiler', label: 'Scene Profiler', run: () => setShowProfiler((v) => !v) },
     { id: 'hub', label: 'Project Hub', keywords: 'open create projects', run: () => { setPreview(null); setShowHub(true) } },
     { id: 'import', label: 'Import assets…', run: () => assetInput.current?.click() },
@@ -1065,35 +1235,42 @@ function App() {
           <span>ENGINE</span>
         </div>
         <nav>
-          {[
-            ['File', fileMenu],
+          {([
+            [editorI18n.t('menu.file'), fileMenu],
             [
-              'Edit',
+              editorI18n.t('menu.edit'),
               [
                 ['Undo', undo, Undo2],
                 ['Redo', redo, Redo2],
                 ['Duplicate selection', () => duplicate(), Copy],
               ],
             ],
-            ['Assets', assetsMenu],
-            ['Plugins', pluginsMenu],
+            [editorI18n.t('menu.assets'), assetsMenu],
+            ...(editorMode !== 'beginner' ? [[editorI18n.t('menu.plugins'), pluginsMenu] as [string, MenuItem[]]] : []),
             [
-              'Project',
+              editorI18n.t('menu.project'),
               [
                 ['Project settings', () => edit('settings'), Settings2],
                 ['UI editor', () => edit('ui'), PanelTop],
                 ['Localization', () => edit('locales'), Globe],
                 ['Export settings', () => modal('exportSettings'), Settings2],
-                ['Platform settings', () => modal('platform'), Globe],
+                ...(editorMode === 'professional' ? [['Platform settings', () => modal('platform'), Globe] as MenuItem] : []),
                 ['Build profiles', () => modal('export'), Hammer],
                 ['Input, Gamepad & Touch', () => setShowInputManager(true), Gamepad2],
-                ['Multiplayer & Net Debugger', () => setShowMultiplayer(true), Wifi],
-                ['Steamworks & Debug Panel', () => setShowSteam(true), Radio],
-                ['Prop / Foliage Scatter Brush', () => setScatterBrush((b) => ({ ...b, enabled: !b.enabled })), Trees],
-                ['Scene Profiler', () => setShowProfiler((v) => !v), Activity],
+                ...(editorMode !== 'beginner' ? [['Multiplayer & Net Debugger', () => setShowMultiplayer(true), Wifi] as MenuItem] : []),
+                ...(editorMode === 'professional' ? [['Steamworks & Debug Panel', () => setShowSteam(true), Radio] as MenuItem] : []),
+                ['Engine 4.0 Settings & Capabilities', () => setShowEngineV4(true), Activity],
+                ['Compute Studio (WebGPU)', () => setShowComputeStudio(true), Cpu],
+                [editorI18n.t('xr.studio'), () => setShowXRStudio(true), Glasses],
+                [editorI18n.t('lab.studio'), () => setShowLabStudio(true), FlaskConical],
+                [editorI18n.t('edu.studio'), () => setShowEduStudio(true), GraduationCap],
+                [editorI18n.t('hub.title'), () => setShowClassroomHub(true), School],
+                [editorI18n.t('collab.title'), () => setShowCollabPacks(true), BookOpen],
+                ...(editorMode === 'professional' ? [['Prop / Foliage Scatter Brush', () => setScatterBrush((b) => ({ ...b, enabled: !b.enabled })), Trees] as MenuItem] : []),
+                ...(editorMode !== 'beginner' ? [['Scene Profiler', () => setShowProfiler((v) => !v), Activity] as MenuItem] : []),
               ],
             ],
-          ].map(([label, items]) => (
+          ] as [string, MenuItem[]][]).map(([label, items]) => (
             <button key={String(label)} onClick={(e) => menuFrom(e.currentTarget, items as MenuItem[])}>
               {String(label)}
             </button>
@@ -1119,7 +1296,7 @@ function App() {
               cursor: 'pointer',
             }}
           >
-            <FolderOpen size={12} /> Projects
+            <FolderOpen size={12} /> {editorI18n.t('btn.projects')}
           </button>
           <span className="project-glyph">
             <Boxes size={14} />
@@ -1155,7 +1332,7 @@ function App() {
         <div className="playback inline-playback">
           <button className={'play ' + (preview ? 'playing' : '')} aria-label="Play" onClick={play}>
             <Play size={12} fill="currentColor" />
-            Play
+            {editorI18n.t('btn.play')}
           </button>
           <button
             className="stop"
@@ -1228,6 +1405,121 @@ function App() {
           <span className="webgl-badge">
             <Globe size={12} /> WebGL 2
           </span>
+          <button
+            type="button"
+            className="webgl-badge"
+            title={`${editorI18n.t('app.engineTitle')} — ${editorI18n.t(`mode.${editorMode}`)} · ${activePerfProfile.toUpperCase()} ${activeResScale}%`}
+            aria-label={editorI18n.t(`mode.${editorMode}`)}
+            onClick={() => setShowEngineV4(true)}
+            style={{
+              cursor: 'pointer',
+              gap: 5,
+              background: editorMode === 'beginner' ? 'rgba(56,189,248,0.16)' : editorMode === 'advanced' ? 'rgba(168,85,247,0.16)' : 'rgba(255,140,50,0.14)',
+              borderColor: editorMode === 'beginner' ? 'rgba(56,189,248,0.45)' : editorMode === 'advanced' ? 'rgba(168,85,247,0.45)' : 'rgba(255,140,50,0.38)',
+            }}
+          >
+            {editorMode === 'beginner' ? <GraduationCap size={13} /> : editorMode === 'advanced' ? <Sliders size={13} /> : <Cpu size={13} />}
+            <span>{activePerfProfile.toUpperCase()} {activeResScale}%</span>
+          </button>
+          {editorMode !== 'beginner' && (
+            <button
+              type="button"
+              className="icon"
+              title="Compute Studio (WebGPU / CPU Simulations)"
+              aria-label="Compute Studio"
+              onClick={() => setShowComputeStudio(true)}
+            >
+              <Cpu size={14} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon"
+            title={editorI18n.t('xr.studio')}
+            aria-label="VR / WebXR Studio"
+            onClick={() => setShowXRStudio(true)}
+          >
+            <Glasses size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon"
+            title={editorI18n.t('lab.studio')}
+            aria-label="Virtual Lab Studio"
+            onClick={() => setShowLabStudio(true)}
+          >
+            <FlaskConical size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon"
+            title={editorI18n.t('edu.studio')}
+            aria-label="Education Studio"
+            onClick={() => setShowEduStudio(true)}
+          >
+            <GraduationCap size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon"
+            title={editorI18n.t('hub.title')}
+            aria-label="School & University Hub"
+            onClick={() => setShowClassroomHub(true)}
+          >
+            <School size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon"
+            title={editorI18n.t('collab.title')}
+            aria-label="Collaboration & Content Packs"
+            onClick={() => {
+              setCollabModalTab('packs')
+              setShowCollabPacks(true)
+            }}
+          >
+            <BookOpen size={14} />
+          </button>
+          {collabConnected && (
+            <button
+              type="button"
+              className="tool"
+              title={`Live Collab (${collabSessionRef.current?.roomId || 'room'}): ${collabPeers.map((peer) => `${peer.name} (${peer.role})`).join(', ')}`}
+              aria-label="Active collaboration peers"
+              onClick={() => {
+                setCollabModalTab('collab')
+                setShowCollabPacks(true)
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '2px 8px',
+                borderRadius: 999,
+                background: 'rgba(16, 185, 129, 0.16)',
+                border: '1px solid rgba(16, 185, 129, 0.45)',
+                color: '#6ee7b7',
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                {collabPeers.slice(0, 4).map((peer) => (
+                  <span
+                    key={peer.peerId}
+                    style={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: '50%',
+                      background: peer.color,
+                      display: 'inline-block',
+                    }}
+                  />
+                ))}
+              </span>
+              <span>{collabPeers.length}</span>
+            </button>
+          )}
           <span className="local-status" title={getLinkedDiskPath() || saved}>
             <i />
             {saved}
@@ -1237,7 +1529,7 @@ function App() {
           {iconBtn('Project settings', Settings2, () => edit('settings'))}
           <button className="export-btn" aria-label="Export" onClick={() => modal('export')}>
             <Upload size={14} />
-            Export
+            {editorI18n.t('btn.export')}
             <ChevronDown size={13} />
           </button>
         </div>
@@ -1251,22 +1543,58 @@ function App() {
           add={() => modal('add')}
           context={context}
           onDropAsset={(assetId, targetId) => dropAsset(assetId, targetId)}
+          collabPeers={collabPeers}
+          localPeerId={collabSessionRef.current?.peerId ?? null}
         />
         <div className="split left" onPointerDown={(e) => resize(e, 'left')} />
         <section className="scene-panel">
+          {editorMode === 'beginner' && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '6px 12px',
+                fontSize: 12,
+                background: 'rgba(56,189,248,0.12)',
+                borderBottom: '1px solid rgba(56,189,248,0.28)',
+                color: '#d8f3ff',
+              }}
+            >
+              <span>{editorI18n.t('mode.beginner.banner')}</span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  onClick={() => setShowEduStudio(true)}
+                  style={{ padding: '2px 8px', fontSize: 11, borderRadius: 4 }}
+                >
+                  {editorI18n.t('edu.studio')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowEngineV4(true)}
+                  style={{ padding: '2px 8px', fontSize: 11, borderRadius: 4 }}
+                >
+                  {editorI18n.t('mode.switchBtn')}
+                </button>
+              </div>
+            </div>
+          )}
           <div className="scene-tabs">
             <button className={tab === 'scene' ? 'active' : ''} onClick={() => setTab('scene')}>
               <Box />
-              Scene
+              {editorI18n.t('tab.scene')}
             </button>
             <button className={tab === 'game' ? 'active' : ''} onClick={play}>
               <Gamepad2 />
-              Game
+              {editorI18n.t('tab.game')}
             </button>
-            <button className={tab === 'script' ? 'active' : ''} onClick={() => setTab('script')}>
-              <Code2 />
-              Script
-            </button>
+            {editorMode !== 'beginner' && (
+              <button className={tab === 'script' ? 'active' : ''} onClick={() => setTab('script')}>
+                <Code2 />
+                {editorI18n.t('tab.script')}
+              </button>
+            )}
             <div className="scene-extras">
               {iconBtn('Frame selected object', Focus, () => setFocus((f) => f + 1))}
               {iconBtn('Maximize viewport', full ? Minimize : Maximize, () => setFull(!full))}
@@ -1276,6 +1604,18 @@ function App() {
             className="viewport"
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
+              const labId = e.dataTransfer.getData('miniforge/lab-item') as LabBlueprintId
+              if (labId && LAB_BLUEPRINTS.some((b) => b.id === labId)) {
+                e.preventDefault()
+                let spawnedId: string | null = null
+                patch((draft) => {
+                  spawnedId = spawnLabBlueprint(draft, labId)
+                }, 'Drop 3D Lab Rig')
+                if (spawnedId) sel([spawnedId])
+                const bp = LAB_BLUEPRINTS.find((b) => b.id === labId)
+                note(`Added ${bp?.title || labId} — tweak parameters in Inspector or press Play!`)
+                return
+              }
               const a = p.assets.find((a) => a.id === e.dataTransfer.getData('miniforge/asset'))
               if (a) use(a)
             }}
@@ -1498,7 +1838,7 @@ function App() {
               onClose={() => setScatterBrush((b) => ({ ...b, enabled: false }))}
             />
           ) : (
-            <Inspector project={p} entityId={selected} onChange={change} onEditAsset={edit} terrainBrush={terrainBrush} onTerrainBrushChange={patchTerrainBrush} />
+            <Inspector project={p} entityId={selected} onChange={change} onEditAsset={edit} terrainBrush={terrainBrush} onTerrainBrushChange={patchTerrainBrush} editorMode={editorMode} />
           )}
         </aside>
         <section className="dock">
@@ -1526,6 +1866,19 @@ function App() {
                 menuAt({ x: rect.left, y: rect.top - 5, items: assetsMenu, above: true })
               }}
               manage={manage}
+            />
+          ) : dock === 'Lab Kit' ? (
+            <LabKitPanel
+              onSpawn={(labId) => {
+                let spawnedId: string | null = null
+                patch((draft) => {
+                  spawnedId = spawnLabBlueprint(draft, labId)
+                }, 'Add 3D Lab Rig')
+                if (spawnedId) sel([spawnedId])
+                const bp = LAB_BLUEPRINTS.find((b) => b.id === labId)
+                note(`Added ${bp?.title || labId} — tweak parameters in Inspector or press Play!`)
+              }}
+              onOpenStudio={() => setShowLabStudio(true)}
             />
           ) : (
             <div className="dock-body">
@@ -1683,6 +2036,101 @@ function App() {
       )}
       <CommandPalette open={paletteOpen} commands={editorCommands} onClose={() => setPaletteOpen(false)} />
       {showProfiler && <SceneProfiler p={p} runtimeStats={preview ? stats : undefined} onClose={() => setShowProfiler(false)} />}
+      {showComputeStudio && (
+        <ComputeStudio
+          p={p}
+          onSave={(compute) =>
+            patch((n) => {
+              n.settings.compute = compute
+            })
+          }
+          onClose={() => setShowComputeStudio(false)}
+        />
+      )}
+      {showXRStudio && (
+        <XRStudio
+          project={p}
+          onPatchProject={patch}
+          onClose={() => setShowXRStudio(false)}
+          onNotify={note}
+        />
+      )}
+      {showEduStudio && (
+        <EducationStudio
+          project={p}
+          onPatchProject={patch}
+          onClose={() => setShowEduStudio(false)}
+        />
+      )}
+      {showClassroomHub && (
+        <ClassroomHubModal
+          project={p}
+          onPatchProject={patch}
+          onLoadProject={(nextProject, notice) => {
+            setP(nextProject)
+            setHistory([])
+            setFuture([])
+            sel([])
+            note(notice)
+          }}
+          onClose={() => setShowClassroomHub(false)}
+          onNotify={note}
+        />
+      )}
+      {showCollabPacks && (
+        <CollabPacksModal
+          project={p}
+          selectedEntityId={selection[0] ?? null}
+          initialTab={collabModalTab}
+          collabSession={collabSessionRef.current}
+          collabConnected={collabConnected}
+          collabPeers={collabPeers}
+          onConnectCollab={connectCollab}
+          onDisconnectCollab={disconnectCollab}
+          onPatchProject={patch}
+          onLoadProject={(nextProject, notice) => {
+            setP(nextProject)
+            setHistory([])
+            setFuture([])
+            sel([])
+            note(notice)
+          }}
+          onClose={() => setShowCollabPacks(false)}
+          onNotify={note}
+        />
+      )}
+      {showLabStudio && (
+        <LabStudio
+          project={p}
+          onPatchProject={patch}
+          onSpawnBlueprint={(labId) => {
+            let spawnedId: string | null = null
+            patch((draft) => {
+              spawnedId = spawnLabBlueprint(draft, labId)
+            }, 'Add 3D Lab Rig')
+            if (spawnedId) sel([spawnedId])
+            const bp = LAB_BLUEPRINTS.find((b) => b.id === labId)
+            note(`Added ${bp?.title || labId} — tweak parameters in Inspector or press Play!`)
+          }}
+          onClose={() => setShowLabStudio(false)}
+          onNotify={note}
+        />
+      )}
+      {showEngineV4 && (
+        <EngineV4Modal
+          p={p}
+          onSave={(payload) =>
+            patch((n) => {
+              n.settings.language = payload.language
+              n.settings.editorMode = payload.editorMode
+              n.settings.performance = payload.performance
+              n.settings.simulation = payload.simulation
+              n.settings.security = payload.security
+            })
+          }
+          onClose={() => setShowEngineV4(false)}
+        />
+      )}
       {showSteam && (
         <SteamStudio
           p={p}
@@ -1827,9 +2275,49 @@ function App() {
                       ? (p.settings.export?.desktopMode === 'source'
                           ? 'Tauri Source ZIP · compile on target OS'
                           : 'Instant Executable (Export Template) · fallback to Source ZIP')
-                      : 'Playable web ZIP'}
+                      : profile === 'pwa'
+                        ? 'Offline PWA ZIP · manifest.webmanifest + Service Worker'
+                        : profile === 'mobile'
+                          ? 'Mobile ZIP · Low profile + Touch + Capacitor config + PWA'
+                          : profile === 'vr'
+                            ? 'VR/WebXR ZIP · VR profile + WebXR + Desktop VR fallback'
+                            : profile === 'classroom-offline'
+                              ? 'Offline Classroom ZIP · PWA + Education HUD + .mfsub.json submit'
+                              : 'Playable web ZIP'}
                   </small>
                 </div>
+                {(() => {
+                  const pre = validateExportTarget(p, profile)
+                  return (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: 'rgba(15, 23, 42, 0.75)',
+                        border: '1px solid #334155',
+                        fontSize: 11,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 4,
+                      }}
+                    >
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', color: '#94a3b8' }}>
+                        <span>Perf: <strong style={{ color: '#e2e8f0' }}>{pre.performanceProfile.toUpperCase()}</strong></span>
+                        {pre.features.pwaOffline && <span style={{ color: '#4ade80' }}>· Offline PWA</span>}
+                        {pre.features.webxrEnabled && <span style={{ color: '#a78bfa' }}>· WebXR</span>}
+                        {pre.features.capacitorConfig && <span style={{ color: '#38bdf8' }}>· Capacitor</span>}
+                        {pre.features.physicsIncluded && <span>· Rapier3D</span>}
+                        {pre.features.eduAssignments > 0 && <span>· {pre.features.eduAssignments} Edu task(s)</span>}
+                      </div>
+                      {pre.warnings.map((w, idx) => (
+                        <div key={`w-${idx}`} style={{ color: '#fbbf24' }}>⚠ {w}</div>
+                      ))}
+                      {pre.recommendations.map((r, idx) => (
+                        <div key={`r-${idx}`} style={{ color: '#94a3b8' }}>• {r}</div>
+                      ))}
+                    </div>
+                  )
+                })()}
                 {buildIssues.length>0 && <div className="project-issues" role="alert"><strong>Resolve before building</strong>{buildIssues.map((issue,index)=><button key={index} onClick={()=>locateIssue(issue)}><b>{issue.owner}</b><span>{issue.message}</span></button>)}</div>}
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                   <button className="minor-btn" type="button" onClick={() => modal('exportSettings')}>
@@ -1868,6 +2356,7 @@ function App() {
                     Image,
                     Stamp,
                     Compass,
+                    PanelTop,
                   ][i] ?? Box
                   return (
                     <button key={kind} onClick={() => newEntity(kind, dialog === 'child' ? selected : null)}>

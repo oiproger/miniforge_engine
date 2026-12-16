@@ -14,6 +14,10 @@ export * from './exportAudit'
 export * from './onboarding'
 import {validateScreens, type UIScreen, type Anchor, type ButtonAction} from './screens'
 export * from './screens'
+export * from './i18n'
+import { validateV4Component } from './v4'
+export * from './v4'
+export * from './computeAsset'
 // Project v1 is plain JSON. A component's type and an asset's ID are stable routing keys.
 export type Vec3 = [number, number, number]
 export type Transform = { position: Vec3; rotation: Vec3; scale: Vec3 }
@@ -42,7 +46,7 @@ export interface Scene {
   environment: Environment
   entities: Entity[]
 }
-export type AssetType = 'material' | 'model' | 'texture' | 'audio' | 'script' | 'prefab' | 'shader' | 'json' | 'skybox' | 'text' | 'particle' | 'html' | 'graph' | 'dialogue' | 'sequence' | 'plugin' | 'db'
+export type AssetType = 'material' | 'model' | 'texture' | 'audio' | 'script' | 'prefab' | 'shader' | 'json' | 'skybox' | 'text' | 'particle' | 'html' | 'graph' | 'dialogue' | 'sequence' | 'plugin' | 'db' | 'compute'
 export interface ModelAnimationClip {
   id: string
   name: string
@@ -440,7 +444,10 @@ function validateEntities(entities: Entity[]): void {
       Array.isArray(e.components) && e.components.every((c) => record(c) && typeof c.type === 'string'),
       'invalid components of ' + e.name,
     )
-    for (const c of e.components) if (c.type === 'terrain') need(validTerrain(c), 'invalid terrain of ' + e.name)
+    for (const c of e.components) {
+      if (c.type === 'terrain') need(validTerrain(c), 'invalid terrain of ' + e.name)
+      validateV4Component(c, e.name)
+    }
     need(record(e.properties), 'invalid entity properties')
   }
   for (const id of ids) {
@@ -456,7 +463,7 @@ function validateEntities(entities: Entity[]): void {
 }
 // Fail at the file boundary before a forgiving editor parser can replace damaged work.
 function validateStructuredAsset(asset: Asset) {
-  if (!['graph', 'dialogue', 'sequence', 'plugin'].includes(asset.type)) return
+  if (!['graph', 'dialogue', 'sequence', 'plugin', 'compute'].includes(asset.type)) return
   const label = asset.type + ' ' + asset.name
   let data
   try { data = JSON.parse(asset.data) }
@@ -464,6 +471,11 @@ function validateStructuredAsset(asset: Asset) {
   need(record(data), label)
   if (asset.type === 'plugin') {
     need(typeof data.code === 'string', label + ' code')
+    return
+  }
+  if (asset.type === 'compute') {
+    need(typeof data.wgsl === 'string' && typeof data.cpuCode === 'string', label + ' wgsl/cpuCode')
+    need(Array.isArray(data.buffers), label + ' buffers')
     return
   }
   if (asset.type === 'sequence') {
@@ -791,6 +803,11 @@ export interface AnimStateMachine {
 }
 
 export type MultiplayerMode = "singleplayer" | "local-splitscreen" | "p2p-webrtc" | "client-server-ws" | "steam-p2p"
+export interface RtcIceServerConfig {
+  urls: string | string[]
+  username?: string
+  credential?: string
+}
 export interface MultiplayerSettings {
   mode: MultiplayerMode
   maxPlayers?: number
@@ -809,6 +826,10 @@ export interface MultiplayerSettings {
   lobbyUI?: boolean
   /** Rooms created by the built-in lobby are public (listed in the browser) by default. */
   lobbyPublic?: boolean
+  /** Custom WebRTC ICE servers (STUN/TURN) for p2p-webrtc mode. */
+  rtcIceServers?: RtcIceServerConfig[]
+  /** Optional WebRTC ICE transport policy ('all' or 'relay' for forced TURN testing). */
+  rtcIceTransportPolicy?: 'all' | 'relay'
 }
 
 export interface SteamAchievementDef {

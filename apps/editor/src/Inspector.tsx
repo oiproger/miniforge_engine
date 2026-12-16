@@ -1,4 +1,5 @@
 import { AnimStateMachineEditor } from './AnimStateMachineEditor'
+import { LAB_PRESETS, getLabPresetMeta, type LabPresetId } from '../../../packages/runtime/src/lab'
 import { MaterialPreview } from './MaterialPreview'
 import { useEffect, useRef, useState } from 'react'
 import {
@@ -28,12 +29,16 @@ import {
   Mountain,
   Film,
   GitBranch,
+  FlaskConical,
   Search,
   Square,
   Sliders,
   Compass,
   Route,
   Wifi,
+  PanelTop,
+  Hand,
+  Glasses,
   Trash2,
   ClipboardPaste,
 } from 'lucide-react'
@@ -98,6 +103,11 @@ const COMPONENT_CATALOG: ComponentMeta[] = [
   { type: 'networkSync', name: 'Network Sync', category: 'Logic', desc: 'Replicate transforms, visibility, lifecycle and selected component/property fields', icon: Wifi, keywords: 'multiplayer network sync rpc webrtc websocket' },
   { type: 'navAgent', name: 'Nav Agent (NPC)', category: 'Navigation', desc: 'Autonomous A* steering + walk/idle crossfade', icon: Route, keywords: 'npc ai pathfinding follow move' },
   { type: 'sprite', name: 'Legacy Sprite', category: 'Effects', desc: 'Simple 3D sprite quad', icon: Square, keywords: '2d quad' },
+  { type: 'xrGrabbable', name: 'XR Grabbable (VR)', category: 'XR / VR', desc: 'Interactive VR object that controllers can grab and throw', icon: Hand, keywords: 'vr xr grab throw hand controller physics' },
+  { type: 'xrPanel', name: 'XR 3D Panel (VR UI)', category: 'XR / VR', desc: 'World-space 3D UI panel with VR laser pointer click', icon: PanelTop, keywords: 'vr xr ui panel 3d canvas laser pointer' },
+  { type: 'labSensor', name: 'Lab Sensor (Virtual Lab)', category: 'Virtual Lab', desc: 'Streams position, velocity, speed, height, rotation or distance to the Live Oscilloscope & CSV/JSON logger', icon: FlaskConical, keywords: 'lab sensor oscilloscope physics experiment telemetry csv json' },
+  { type: 'labApparatus', name: 'Lab Apparatus (3D RK4 Rig)', category: 'Virtual Lab', desc: 'Interactive 3D scientific apparatus (Pendulum, Spring-Mass, Projectile, RC Circuit) with live Play sliders & Oscilloscope', icon: FlaskConical, keywords: 'lab apparatus pendulum spring rc circuit projectile physics edutech' },
+  { type: 'worldUI', name: '3D UI', category: 'UI', desc: 'Render any HTML UI asset or UI Editor Screen / Element in 3D space with mouse click, wheel scroll & keyboard focus', icon: PanelTop, keywords: '3d ui world screen html hud element panel terminal monitor interactive scroll keyboard mouse' },
 ]
 const names: Record<string, string> = Object.fromEntries(COMPONENT_CATALOG.map((c) => [c.type, c.name]))
 const icons: Record<string, typeof Box> = Object.fromEntries(COMPONENT_CATALOG.map((c) => [c.type, c.icon]))
@@ -293,6 +303,7 @@ export function Inspector({
   onEditAsset,
   terrainBrush,
   onTerrainBrushChange,
+  editorMode = 'professional',
 }: {
   project: Project
   entityId: string | null
@@ -300,7 +311,17 @@ export function Inspector({
   onEditAsset?: (id: string) => void
   terrainBrush?: TerrainBrushConfig
   onTerrainBrushChange?: (patch: Partial<TerrainBrushConfig>) => void
+  editorMode?: 'beginner' | 'advanced' | 'professional'
 }) {
+  const beginnerHiddenComponents = new Set([
+    'networkSync',
+    'compute',
+    'lightProbe',
+    'reflectionProbe',
+    'navZone',
+    'reverbZone',
+    'script',
+  ])
   const [editingAnimSM, setEditingAnimSM] = useState<number | null>(null)
   const [adding, showAdd] = useState(false)
   const [compBox, setCompBox] = useState({ top: 80, left: 16, width: 260, listMaxHeight: 260 })
@@ -503,6 +524,66 @@ export function Inspector({
       case 'navZone':
         Object.assign(item, makeNavZone())
         break
+      case 'xrGrabbable':
+        Object.assign(item, {
+          grabMode: 'free',
+          throwVelocityScale: 1.15,
+          returnOnDrop: false,
+        })
+        break
+      case 'xrPanel':
+        Object.assign(item, {
+          title: 'VR Panel',
+          text: 'Point laser & pull trigger',
+          width: 1.6,
+          height: 0.9,
+          interactive: true,
+          billboard: false,
+        })
+        break
+      case 'labSensor':
+        Object.assign(item, {
+          sensorType: 'height',
+          channel: 'sensor_y',
+          unit: 'm',
+          axis: 'y',
+          targetEntity: '',
+          sampleRateHz: 30,
+          color: '#38bdf8',
+        })
+        break
+      case 'labApparatus':
+        Object.assign(item, {
+          preset: 'pendulum',
+          channelPrefix: 'pend',
+          autoRun: true,
+          sampleRateHz: 30,
+          params: Object.fromEntries(getLabPresetMeta('pendulum').params.map((p) => [p.key, p.defaultValue])),
+          parts: {},
+        })
+        break
+      case 'worldUI': {
+        const firstHtml = project.assets.find((a) => a.type === 'html')
+        const firstScreen = (project.screens || [])[0]
+        Object.assign(item, {
+          sourceType: firstHtml ? 'html' : firstScreen ? 'uiScreen' : 'html',
+          htmlAssetId: firstHtml?.id || '',
+          uiScreenId: firstScreen?.id || 'playing',
+          uiElementId: (project.ui || [])[0]?.id || '',
+          title: '3D UI',
+          width: 1,
+          height: 1,
+          resolutionW: 640,
+          resolutionH: 480,
+          background: '#0b111b',
+          accentColor: '#38bdf8',
+          opacity: 1,
+          interactive: true,
+          scrollable: true,
+          billboard: false,
+        })
+        break
+      }
       case 'networkSync':
         Object.assign(item, {
           owner: 'host',
@@ -1025,6 +1106,322 @@ export function Inspector({
             </Field>
           </>
         )}
+        {c.type === 'xrGrabbable' && (
+          <>
+            <Field label="Grab mode">
+              <select value={c.grabMode || 'free'} onChange={(e) => prop('grabMode', e.target.value)}>
+                <option value="free">Free (preserve offset)</option>
+                <option value="snap">Snap to hand</option>
+                <option value="two-hand">Two-hand</option>
+              </select>
+            </Field>
+            <Field label="Throw scale">
+              <Numeric label="Throw scale" value={c.throwVelocityScale ?? 1.15} min={0} max={5} step={0.05} change={(v) => prop('throwVelocityScale', v)} />
+            </Field>
+            <Field label="Return on drop">
+              <input type="checkbox" checked={Boolean(c.returnOnDrop)} onChange={(e) => prop('returnOnDrop', e.target.checked)} />
+            </Field>
+          </>
+        )}
+        {c.type === 'xrPanel' && (
+          <>
+            <Field label="Title">
+              <input value={c.title || ''} onChange={(e) => prop('title', e.target.value)} />
+            </Field>
+            <Field label="Text">
+              <input value={c.text || ''} onChange={(e) => prop('text', e.target.value)} />
+            </Field>
+            <Field label="Width (m)">
+              <Numeric label="Width" value={c.width ?? 1.6} min={0.2} max={10} step={0.1} change={(v) => prop('width', v)} />
+            </Field>
+            <Field label="Height (m)">
+              <Numeric label="Height" value={c.height ?? 0.9} min={0.2} max={10} step={0.1} change={(v) => prop('height', v)} />
+            </Field>
+            <Field label="Interactive">
+              <input type="checkbox" checked={c.interactive !== false} onChange={(e) => prop('interactive', e.target.checked)} />
+            </Field>
+            <Field label="Billboard">
+              <input type="checkbox" checked={Boolean(c.billboard)} onChange={(e) => prop('billboard', e.target.checked)} />
+            </Field>
+          </>
+        )}
+        {c.type === 'labSensor' && (
+          <>
+            <Field label="Sensor type">
+              <select value={c.sensorType || 'height'} onChange={(e) => prop('sensorType', e.target.value)}>
+                <option value="height">Height (Y)</option>
+                <option value="position">Position (Axis)</option>
+                <option value="velocity">Velocity (Axis)</option>
+                <option value="speed">Speed (|v|)</option>
+                <option value="distance">Distance to Target</option>
+                <option value="rotation">Rotation (Axis)</option>
+                <option value="custom">Custom (Script / Event Graph)</option>
+              </select>
+            </Field>
+            <Field label="Channel ID">
+              <input value={c.channel || ''} placeholder="e.g. sphere_height" onChange={(e) => prop('channel', e.target.value)} />
+            </Field>
+            <Field label="Unit">
+              <input value={c.unit ?? 'm'} placeholder="m, m/s, rad..." onChange={(e) => prop('unit', e.target.value)} />
+            </Field>
+            {(c.sensorType === 'position' || c.sensorType === 'velocity' || c.sensorType === 'rotation') && (
+              <Field label="Axis">
+                <select value={c.axis || 'y'} onChange={(e) => prop('axis', e.target.value)}>
+                  <option value="x">X</option>
+                  <option value="y">Y</option>
+                  <option value="z">Z</option>
+                  <option value="magnitude">Magnitude</option>
+                </select>
+              </Field>
+            )}
+            {c.sensorType === 'distance' && (
+              <Field label="Target entity">
+                <input value={c.targetEntity || ''} placeholder="Entity ID or Name" onChange={(e) => prop('targetEntity', e.target.value)} />
+              </Field>
+            )}
+            <Field label="Sample rate (Hz)">
+              <Numeric label="Hz" value={c.sampleRateHz ?? 30} min={1} max={240} step={1} change={(v) => prop('sampleRateHz', v)} />
+            </Field>
+            <Field label="Trace color">
+              <input type="color" value={c.color || '#38bdf8'} onChange={(e) => prop('color', e.target.value)} />
+            </Field>
+          </>
+        )}
+        {c.type === 'labApparatus' && (() => {
+          const preset = (c.preset || 'pendulum') as LabPresetId
+          const meta = getLabPresetMeta(preset)
+          const paramsObj = (c.params && typeof c.params === 'object' ? c.params : {}) as Record<string, number>
+          return (
+            <>
+              <Field label="Preset model">
+                <select
+                  value={preset}
+                  onChange={(e) => {
+                    const nextId = e.target.value as LabPresetId
+                    const nextMeta = getLabPresetMeta(nextId)
+                    prop('preset', nextId)
+                    prop('params', Object.fromEntries(nextMeta.params.map((p) => [p.key, p.defaultValue])))
+                  }}
+                >
+                  {LAB_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>{p.title}</option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Channel prefix">
+                <input value={c.channelPrefix ?? preset} onChange={(e) => prop('channelPrefix', e.target.value)} />
+              </Field>
+              <Field label="Auto-run on Play">
+                <input type="checkbox" checked={c.autoRun !== false} onChange={(e) => prop('autoRun', e.target.checked)} />
+              </Field>
+              <Field label="Sample rate (Hz)">
+                <Numeric label="Hz" value={c.sampleRateHz ?? 30} min={1} max={120} step={1} change={(v) => prop('sampleRateHz', v)} />
+              </Field>
+              {meta.params.map((pDef) => {
+                const val = paramsObj[pDef.key] ?? pDef.defaultValue
+                return (
+                  <Field key={pDef.key} label={`${pDef.label}${pDef.unit ? ` (${pDef.unit})` : ''}`}>
+                    <Numeric
+                      label={pDef.label}
+                      value={val}
+                      min={pDef.min}
+                      max={pDef.max}
+                      step={pDef.step}
+                      change={(v) => prop('params', { ...paramsObj, [pDef.key]: v })}
+                    />
+                  </Field>
+                )
+              })}
+            </>
+          )
+        })()}
+        {c.type === 'worldUI' && (() => {
+          const htmlAssets = project.assets.filter((a) => a.type === 'html')
+          const defaultPhaseScreens: Array<{ id: string; name: string; phase: string }> = [
+            { id: 'playing', name: 'Game HUD', phase: 'playing' },
+            { id: 'menu', name: 'Main menu', phase: 'menu' },
+            { id: 'paused', name: 'Pause', phase: 'paused' },
+            { id: 'results', name: 'Results', phase: 'results' },
+          ]
+          const persistedScreens = project.screens || []
+          const uiScreens: Array<{ id: string; name: string; phase: string }> = [
+            ...defaultPhaseScreens.map(
+              (d) => persistedScreens.find((s) => s.phase === d.phase) || d,
+            ),
+            persistedScreens.find((s) => s.id === 'dialogue') || {
+              id: 'dialogue',
+              name: 'Dialogue',
+              phase: 'window',
+            },
+            ...persistedScreens.filter((s) => s.phase === 'window' && s.id !== 'dialogue'),
+          ]
+          const uiElements = project.ui || []
+          const hasLegacyWidgets = Array.isArray(c.widgets) && c.widgets.length > 0
+          const sourceType =
+            c.sourceType ||
+            (c.htmlAssetId || c.html
+              ? 'html'
+              : c.uiScreenId
+                ? 'uiScreen'
+                : c.uiElementId
+                  ? 'uiElement'
+                  : hasLegacyWidgets
+                    ? 'widgets'
+                    : 'html')
+          return (
+            <>
+              <Field label="UI Source">
+                <select value={sourceType} onChange={(e) => prop('sourceType', e.target.value)}>
+                  <option value="html">HTML UI Asset</option>
+                  <option value="uiScreen">UI Editor Screen</option>
+                  <option value="uiElement">UI Editor Element</option>
+                  {hasLegacyWidgets && <option value="widgets">Built-in 3D Widgets</option>}
+                </select>
+              </Field>
+              {sourceType === 'html' && (
+                <>
+                  <Field label="HTML UI Asset">
+                    <select value={c.htmlAssetId || ''} onChange={(e) => prop('htmlAssetId', e.target.value)}>
+                      <option value="">(None — select or create)</option>
+                      {htmlAssets.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                    {c.htmlAssetId && (
+                      <button
+                        type="button"
+                        className="mf-secondary"
+                        style={{ flex: 1, fontSize: 11 }}
+                        onClick={() => onEditAsset?.(c.htmlAssetId)}
+                      >
+                        Edit HTML UI
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="mf-secondary"
+                      style={{ flex: 1, fontSize: 11 }}
+                      onClick={() => {
+                        const newId = uid('html')
+                        edit((draft) => {
+                          draft.assets.push({
+                            id: newId,
+                            name: `${entity?.name || '3D UI'} UI`,
+                            type: 'html',
+                            data: `<div class="panel">
+  <h2>${entity?.name || '3D UI'}</h2>
+  <p>Interactive 3D HTML UI — click, scroll &amp; type!</p>
+  <input id="msg" placeholder="Type message &amp; press Enter..." />
+  <button id="btn">Send Event</button>
+  <div id="log" class="log"></div>
+</div>`,
+                            properties: {
+                              css: `body{margin:0;padding:16px;background:#0b111b;color:#f1f5f9;font-family:system-ui,sans-serif;}
+.panel{display:flex;flex-direction:column;gap:10px;}
+h2{margin:0;color:#38bdf8;font-size:18px;}
+input{padding:8px 10px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;}
+button{padding:8px 12px;border-radius:6px;border:1px solid #38bdf8;background:#0284c7;color:#fff;font-weight:600;cursor:pointer;}
+.log{max-height:180px;overflow:auto;padding:8px;background:#0f172a;border-radius:6px;font-family:monospace;font-size:12px;}`,
+                              js: `const inp = document.getElementById('msg');
+const log = document.getElementById('log');
+function send(){
+  const v = inp.value.trim();
+  if(!v) return;
+  const line = document.createElement('div');
+  line.textContent = '> ' + v;
+  log.appendChild(line);
+  log.scrollTop = log.scrollHeight;
+  window.miniforge?.emit('ui3d.message', { text: v });
+  inp.value = '';
+}
+document.getElementById('btn').onclick = send;
+inp.addEventListener('keydown', (e) => { if(e.key === 'Enter') send(); });`,
+                            },
+                          })
+                          const ent = getScene(draft).entities.find((x) => x.id === entity?.id)
+                          const comp = ent?.components.find((x) => x.type === 'worldUI')
+                          if (comp) {
+                            comp.sourceType = 'html'
+                            comp.htmlAssetId = newId
+                          }
+                        })
+                        onEditAsset?.(newId)
+                      }}
+                    >
+                      + Create &amp; Edit HTML UI
+                    </button>
+                  </div>
+                </>
+              )}
+              {sourceType === 'uiScreen' && (
+                <>
+                  <Field label="UI Screen">
+                    <select value={c.uiScreenId || ''} onChange={(e) => prop('uiScreenId', e.target.value)}>
+                      <option value="">(Select screen)</option>
+                      {uiScreens.map((scr) => (
+                        <option key={scr.id} value={scr.id}>
+                          {scr.name} ({scr.phase})
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <button
+                    type="button"
+                    className="mf-secondary"
+                    style={{ width: '100%', fontSize: 11, marginBottom: 6 }}
+                    onClick={() => onEditAsset?.('ui')}
+                  >
+                    Open UI Editor
+                  </button>
+                </>
+              )}
+              {sourceType === 'uiElement' && (
+                <>
+                  <Field label="UI Element">
+                    <select value={c.uiElementId || ''} onChange={(e) => prop('uiElementId', e.target.value)}>
+                      <option value="">(Select UI element)</option>
+                      {uiElements.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          [{u.screen || 'playing'}] {u.id} ({u.type})
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <button
+                    type="button"
+                    className="mf-secondary"
+                    style={{ width: '100%', fontSize: 11, marginBottom: 6 }}
+                    onClick={() => onEditAsset?.('ui')}
+                  >
+                    Open UI Editor
+                  </button>
+                </>
+              )}
+              <Field label="Resolution W">
+                <Numeric label="Res W" value={c.resolutionW ?? 640} min={256} max={2048} step={64} change={(v) => prop('resolutionW', v)} />
+              </Field>
+              <Field label="Resolution H">
+                <Numeric label="Res H" value={c.resolutionH ?? 480} min={256} max={2048} step={64} change={(v) => prop('resolutionH', v)} />
+              </Field>
+              <Field label="Opacity">
+                <Numeric label="Opacity" value={c.opacity ?? 1} min={0.1} max={1} step={0.05} change={(v) => prop('opacity', v)} />
+              </Field>
+              <Field label="Interactive">
+                <input type="checkbox" checked={c.interactive !== false} onChange={(e) => prop('interactive', e.target.checked)} />
+              </Field>
+              <Field label="Scrollable">
+                <input type="checkbox" checked={c.scrollable !== false} onChange={(e) => prop('scrollable', e.target.checked)} />
+              </Field>
+              <Field label="Billboard">
+                <input type="checkbox" checked={Boolean(c.billboard)} onChange={(e) => prop('billboard', e.target.checked)} />
+              </Field>
+            </>
+          )
+        })()}
         {c.type === 'networkSync' && (
           <>
             <Field label="Owner authority">
@@ -1577,33 +1974,37 @@ export function Inspector({
                 }}
               />
             </Field>
-            <Field label="Static (Batch)">
-              <input
-                type="checkbox"
-                aria-label="Static batching"
-                title="Combine this static mesh with other static meshes sharing the same material at runtime"
-                checked={Boolean(entity.properties.staticBatch)}
-                onChange={(e) =>
-                  editEntity((obj) => {
-                    obj.properties.staticBatch = e.target.checked
-                  })
-                }
-              />
-            </Field>
-            <Field label="Cull distance (m)">
-              <Numeric
-                label="Entity cull distance"
-                value={entity.properties.cullDistance ?? 0}
-                min={0}
-                max={300}
-                step={5}
-                change={(v) =>
-                  editEntity((obj) => {
-                    obj.properties.cullDistance = v > 0 ? v : undefined
-                  })
-                }
-              />
-            </Field>
+            {editorMode !== 'beginner' && (
+              <>
+                <Field label="Static (Batch)">
+                  <input
+                    type="checkbox"
+                    aria-label="Static batching"
+                    title="Combine this static mesh with other static meshes sharing the same material at runtime"
+                    checked={Boolean(entity.properties.staticBatch)}
+                    onChange={(e) =>
+                      editEntity((obj) => {
+                        obj.properties.staticBatch = e.target.checked
+                      })
+                    }
+                  />
+                </Field>
+                <Field label="Cull distance (m)">
+                  <Numeric
+                    label="Entity cull distance"
+                    value={entity.properties.cullDistance ?? 0}
+                    min={0}
+                    max={300}
+                    step={5}
+                    change={(v) =>
+                      editEntity((obj) => {
+                        obj.properties.cullDistance = v > 0 ? v : undefined
+                      })
+                    }
+                  />
+                </Field>
+              </>
+            )}
             {entity.properties.prefabId && (
               <div style={{ padding: '6px 8px', borderRadius: 6, background: 'rgba(88, 216, 255, 0.08)', border: '1px solid rgba(88, 216, 255, 0.28)', marginTop: 4, display: 'flex', flexDirection: 'column', gap: 5 }}>
                 <small style={{ color: '#8ee6ff', fontWeight: 600 }}>
@@ -1713,6 +2114,7 @@ export function Inspector({
                 </div>
                 <div className="mf-comp-list" style={{ maxHeight: compBox.listMaxHeight }}>
                   {COMPONENT_CATALOG.filter((item) => {
+                    if (editorMode === 'beginner' && beginnerHiddenComponents.has(item.type)) return false
                     const q = compSearch.trim().toLowerCase()
                     if (!q) return true
                     return (

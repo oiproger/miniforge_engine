@@ -372,6 +372,54 @@ export function createEventGraphLifecycle(
       }
       case 'steam.getUserName':
         return { name: api.steam.getUser().name }
+      case 'compute.getBackend':
+        return { backend: api.compute?.getBackend?.() ?? 'cpu-fallback' }
+      case 'xr.isActive':
+        return {
+          active: Boolean(api.xr?.isActive?.()),
+          mode: api.xr?.getMode?.() ?? 'none',
+        }
+      case 'xr.getControllerPose': {
+        const hand = String(get('hand', 'right')) === 'left' ? 'left' : 'right'
+        const ctrl = api.xr?.getController?.(hand)
+        return {
+          position: ctrl ? [...ctrl.pose.position] : [0, 0, 0],
+          trigger: ctrl?.trigger ?? 0,
+          grip: ctrl?.grip ?? 0,
+          grabbed: ctrl?.grabbedEntityId ?? '',
+        }
+      }
+      case 'lab.getLatest': {
+        const ch = String(get('channel', 'sensor_1')).trim()
+        const st = ch ? api.lab?.getStats?.(ch) : undefined
+        return {
+          value: st?.current ?? 0,
+          mean: st?.mean ?? 0,
+          count: st?.count ?? 0,
+        }
+      }
+      case 'lab.isRecording':
+        return {
+          recording: Boolean(api.lab?.isRecording?.()),
+          time: api.lab?.getTime?.() ?? 0,
+        }
+      case 'edu.getProgress': {
+        const p = api.edu?.getProgress?.()
+        return {
+          percent: p?.scorePercent ?? 0,
+          score: p?.earnedPoints ?? 0,
+          passed: Boolean(p?.passed),
+        }
+      }
+      case 'edu.isPassed':
+        return { passed: Boolean(api.edu?.isPassed?.()) }
+      case 'edu.getScore':
+        return { score: api.edu?.getScore?.() ?? 0 }
+      case 'ui3d.getValue': {
+        const id = resolveEntityId(get('entity', 'self'))
+        const wid = String(get('widgetId', '')).trim()
+        return { value: id && wid ? api.ui3d?.getValue?.(id, wid) : undefined }
+      }
       case 'net.getEntityVar':
         return { value: api.net.getEntityVar(resolveEntityId(get('id')), String(get('key', 'hp')), get('fallback', 0)) }
       case 'net.isHost':
@@ -1241,7 +1289,288 @@ export function createEventGraphLifecycle(
       case 'steam.cloudSave': {
         const fn = String(get('filename', 'save.json')).trim()
         const data = String(get('data', '{}'))
-        complete(fn ? api.steam.cloudWrite(fn, data) : Promise.reject(new Error('Missing Steam Cloud filename')))
+        complete(
+          !fn ? Promise.reject(new Error('Missing Steam Cloud filename'))
+            : api.steam.isCloudEnabled && !api.steam.isCloudEnabled()
+              ? Promise.reject(new Error('Steam Cloud disabled in project settings'))
+              : api.steam.cloudWrite(fn, data),
+        )
+        break
+      }
+      case 'steam.cloudRead': {
+        const fn = String(get('filename', 'save.json')).trim()
+        complete(
+          !fn ? Promise.reject(new Error('Missing Steam Cloud filename'))
+            : api.steam.isCloudEnabled && !api.steam.isCloudEnabled()
+              ? Promise.reject(new Error('Steam Cloud disabled in project settings'))
+              : api.steam.cloudRead(fn).then((data) => {
+                  if (typeof data !== 'string') throw new Error(`Steam Cloud read failed: ${fn}`)
+                  return data
+                }),
+          (r) => typeof r === 'string',
+        )
+        break
+      }
+      case 'steam.cloudDelete': {
+        const fn = String(get('filename', 'save.json')).trim()
+        complete(
+          !fn ? Promise.reject(new Error('Missing Steam Cloud filename'))
+            : api.steam.isCloudEnabled && !api.steam.isCloudEnabled()
+              ? Promise.reject(new Error('Steam Cloud disabled in project settings'))
+              : api.steam.cloudDelete(fn),
+        )
+        break
+      }
+      case 'steam.listCloudFiles': {
+        complete(
+          api.steam.isCloudEnabled && !api.steam.isCloudEnabled()
+            ? Promise.reject(new Error('Steam Cloud disabled in project settings'))
+            : api.steam.listCloudFiles(),
+          Array.isArray,
+        )
+        break
+      }
+      case 'steam.readStat': {
+        const statName = String(get('name', 'kills')).trim()
+        const fp = Boolean(get('floatingPoint', false))
+        complete(
+          !statName ? Promise.reject(new Error('Missing Steam stat name'))
+            : api.steam.readStat(statName, fp).then((val) => {
+                if (typeof val !== 'number' || Number.isNaN(val)) throw new Error(`Steam stat read failed: ${statName}`)
+                return val
+              }),
+          (r) => typeof r === 'number' && !Number.isNaN(r),
+        )
+        break
+      }
+      case 'steam.writeStat': {
+        const statName = String(get('name', 'kills')).trim()
+        const val = Number(get('value', 0))
+        const fp = Boolean(get('floatingPoint', false))
+        complete(
+          !statName ? Promise.reject(new Error('Missing Steam stat name'))
+            : Number.isNaN(val) ? Promise.reject(new Error('Invalid Steam stat value'))
+            : api.steam.writeStat(statName, val, fp),
+        )
+        break
+      }
+      case 'steam.clearAchievement': {
+        const ach = String(get('id', '')).trim()
+        complete(ach ? api.steam.clearAchievement(ach) : Promise.reject(new Error('Missing Steam achievement ID')))
+        break
+      }
+      case 'steam.queryAchievement': {
+        const ach = String(get('id', '')).trim()
+        complete(
+          ach ? api.steam.queryAchievement(ach) : Promise.reject(new Error('Missing Steam achievement ID')),
+          (r) => typeof r === 'boolean',
+        )
+        break
+      }
+      case 'steam.isDlcInstalled': {
+        const dlcAppId = Number(get('appId', 0))
+        complete(
+          Number.isInteger(dlcAppId) && dlcAppId > 0
+            ? api.steam.isDlcInstalled(dlcAppId)
+            : Promise.reject(new Error('Invalid Steam DLC AppID')),
+          (r) => typeof r === 'boolean',
+        )
+        break
+      }
+      case 'steam.clearRichPresence': {
+        void api.steam.clearRichPresence()
+        next()
+        break
+      }
+      case 'steam.setLobbyData': {
+        const k = String(get('key', 'map')).trim()
+        const v = String(get('value', ''))
+        complete(k ? api.steam.setLobbyData(k, v) : Promise.reject(new Error('Missing Steam lobby data key')))
+        break
+      }
+      case 'compute.run': {
+        const asset = String(get('asset', '')).trim()
+        const passes = Math.max(1, Math.round(Number(get('passes', 1)) || 1))
+        complete(
+          asset && api.compute
+            ? api.compute.runAsset(asset, undefined, passes).then((r) => r.durationMs)
+            : Promise.reject(new Error('Missing compute asset ID or name')),
+          (r) => typeof r === 'number' && !Number.isNaN(r),
+        )
+        break
+      }
+      case 'compute.setUniform': {
+        const asset = String(get('asset', '')).trim()
+        const name = String(get('name', 'dt')).trim()
+        const value = Number(get('value', 0))
+        complete(
+          asset && name && api.compute && !Number.isNaN(value)
+            ? Promise.resolve(api.compute.setUniform(asset, name, value)).then(() => true)
+            : Promise.reject(new Error('Invalid compute uniform arguments')),
+        )
+        break
+      }
+      case 'compute.reset': {
+        const asset = String(get('asset', '')).trim()
+        complete(
+          asset && api.compute
+            ? Promise.resolve(api.compute.resetAsset(asset)).then(() => true)
+            : Promise.reject(new Error('Missing compute asset ID or name')),
+        )
+        break
+      }
+      case 'compute.applyToScene': {
+        const asset = String(get('asset', '')).trim()
+        const tag = String(get('tag', 'compute_particle')).trim() || 'compute_particle'
+        const binding = Number(get('binding', 1))
+        const scale = Number(get('scale', 4)) || 4
+        complete(
+          asset && api.compute
+            ? api.compute.applyToScene(asset, { tag, binding: Number.isFinite(binding) ? binding : 1, scale })
+            : Promise.reject(new Error('Missing compute asset ID or name')),
+          (r) => typeof r === 'number' && !Number.isNaN(r),
+        )
+        break
+      }
+      case 'xr.enterVR': {
+        const emulator = Boolean(get('emulator', true))
+        complete(
+          api.xr
+            ? api.xr.enterVR({ emulator })
+            : Promise.reject(new Error('XR subsystem unavailable')),
+          (r) => typeof r === 'string' && r !== 'none',
+        )
+        break
+      }
+      case 'xr.exitVR': {
+        complete(
+          api.xr
+            ? api.xr.exitVR().then(() => true)
+            : Promise.reject(new Error('XR subsystem unavailable')),
+        )
+        break
+      }
+      case 'xr.teleport': {
+        const raw = get('target', [0, 0, 0])
+        const target: [number, number, number] = Array.isArray(raw)
+          ? [Number(raw[0]) || 0, Number(raw[1]) || 0, Number(raw[2]) || 0]
+          : [0, 0, 0]
+        api.xr?.teleportTo?.(target)
+        next()
+        break
+      }
+      case 'xr.setPanelText': {
+        const entity = String(get('entity', '')).trim()
+        const text = String(get('text', ''))
+        if (entity) api.xr?.setPanelText?.(entity, text)
+        next()
+        break
+      }
+      case 'lab.recordSample': {
+        const ch = String(get('channel', 'sensor_1')).trim()
+        const val = Number(get('value', 0))
+        if (ch && Number.isFinite(val)) api.lab?.recordSample?.(ch, val)
+        next()
+        break
+      }
+      case 'lab.startRecording': {
+        api.lab?.startRecording?.(Boolean(get('resetTime', false)))
+        next()
+        break
+      }
+      case 'lab.stopRecording': {
+        api.lab?.stopRecording?.()
+        next()
+        break
+      }
+      case 'lab.addAnnotation': {
+        const label = String(get('label', 'Event'))
+        const ch = String(get('channel', '')).trim() || undefined
+        api.lab?.addAnnotation?.(label, ch)
+        next()
+        break
+      }
+      case 'lab.setParameter': {
+        const key = String(get('key', '')).trim()
+        const val = Number(get('value', 0))
+        const rawEnt = String(get('entity', '')).trim()
+        const entityId = rawEnt ? resolveEntityId(rawEnt) : undefined
+        const ok = Boolean(key && Number.isFinite(val) && api.lab?.setParameter?.(key, val, entityId))
+        setOut({ ok })
+        next()
+        break
+      }
+      case 'lab.resetExperiment': {
+        const rawEnt = String(get('entity', '')).trim()
+        const entityId = rawEnt ? resolveEntityId(rawEnt) : undefined
+        api.lab?.resetExperiment?.(entityId)
+        next()
+        break
+      }
+      case 'lab.loadPreset': {
+        const preset = String(get('preset', '')).trim()
+        const ok = Boolean(preset && api.lab?.loadPreset?.(preset))
+        setOut({ ok })
+        next()
+        break
+      }
+      case 'edu.completeTask': {
+        const taskId = String(get('taskId', '')).trim()
+        const note = String(get('note', '')).trim() || undefined
+        if (taskId) api.edu?.completeTask?.(taskId, note)
+        next()
+        break
+      }
+      case 'edu.reportMetric': {
+        const key = String(get('key', '')).trim()
+        const value = get('value', 0)
+        if (key) api.edu?.reportMetric?.(key, typeof value === 'boolean' || typeof value === 'string' ? value : Number(value) || 0)
+        next()
+        break
+      }
+      case 'ui3d.setText': {
+        const id = resolveEntityId(get('entity', 'self'))
+        const wid = String(get('widgetId', '')).trim()
+        if (id && wid) api.ui3d?.setText?.(id, wid, String(get('text', '')))
+        next()
+        break
+      }
+      case 'ui3d.setValue': {
+        const id = resolveEntityId(get('entity', 'self'))
+        const wid = String(get('widgetId', '')).trim()
+        if (id && wid) api.ui3d?.setValue?.(id, wid, get('value', 0))
+        next()
+        break
+      }
+      case 'ui3d.appendLog': {
+        const id = resolveEntityId(get('entity', 'self'))
+        const wid = String(get('widgetId', '')).trim() || undefined
+        if (id) api.ui3d?.appendLog?.(id, String(get('line', '')), wid)
+        next()
+        break
+      }
+      case 'ui3d.setVisible': {
+        const id = resolveEntityId(get('entity', 'self'))
+        const visible = Boolean(get('visible', true))
+        const ok = Boolean(id && api.ui3d?.setVisible?.(id, visible))
+        setOut({ ok })
+        next()
+        break
+      }
+      case 'ui3d.setSourceScreen': {
+        const id = resolveEntityId(get('entity', 'self'))
+        const screenId = String(get('screenId', '')).trim()
+        const ok = Boolean(id && screenId && api.ui3d?.setSourceScreen?.(id, screenId))
+        setOut({ ok })
+        next()
+        break
+      }
+      case 'engine.setTimeScale': {
+        const requested = Number(get('scale', 1))
+        const safeScale = Number.isFinite(requested) ? requested : 1
+        const active = api.engine?.setTimeScale?.(safeScale)
+        setOut({ scale: typeof active === 'number' && Number.isFinite(active) ? active : safeScale })
+        next()
         break
       }
       case 'net.hostLan': {
@@ -1455,6 +1784,45 @@ export function createEventGraphLifecycle(
           const off = api.events.on(runtimeEvent.name, (payload) => {
             if (destroyed) return
             const outputs = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {}
+            const scope: ExecScope = {
+              ...mainScopeBase,
+              eventData: outputs,
+              nodeOutputs: new Map([[n.id, outputs]]),
+            }
+            runFromPin(scope, n.id, 'exec', { steps: 0 }, 0)
+          })
+          unsubs.push(off)
+        }
+        if (n.type === 'event.onLabThreshold') {
+          const ch = String(n.inputs?.channel ?? '').trim()
+          const op = String(n.inputs?.operator ?? '>=')
+          const threshold = Number(n.inputs?.threshold ?? 1)
+          const once = Boolean(n.inputs?.once ?? false)
+          let prevMet = false
+          let firedOnce = false
+          const off = api.events.on('lab.sample', (payload) => {
+            if (destroyed || (once && firedOnce)) return
+            if (!payload || typeof payload !== 'object') return
+            const p = payload as Record<string, unknown>
+            const sampleCh = String(p.channelId ?? '')
+            if (ch && sampleCh !== ch) return
+            const v = Number(p.v)
+            if (!Number.isFinite(v) || !Number.isFinite(threshold)) return
+            const met =
+              op === '>'
+                ? v > threshold
+                : op === '<='
+                  ? v <= threshold
+                  : op === '<'
+                    ? v < threshold
+                    : op === '=='
+                      ? Math.abs(v - threshold) <= 1e-6
+                      : v >= threshold
+            const shouldFire = met && !prevMet
+            prevMet = met
+            if (!shouldFire) return
+            firedOnce = true
+            const outputs = { channel: sampleCh, value: v, time: Number(p.t ?? 0) }
             const scope: ExecScope = {
               ...mainScopeBase,
               eventData: outputs,

@@ -3,6 +3,8 @@ import { makeDefaultPlugin } from '../../../packages/project-schema/src'
 import { PluginEditor, PluginManagerPanel } from './PluginManager'
 import { MaterialPreview } from './MaterialPreview'
 import { ShaderStudio } from './ShaderStudio'
+import { ComputeAssetEditor } from './ComputeAssetEditor'
+import { makeComputeAsset } from '../../../packages/project-schema/src'
 import { makeDefaultDialogueGraph, makeDefaultSequence } from '../../../packages/project-schema/src'
 import { MeshBuilder, defaultMeshBuilderRecipe, buildRecipeToGlbDataUrl } from './MeshBuilder'
 import { PaintEditor } from './PaintEditor'
@@ -21,6 +23,7 @@ import {
   SlidersHorizontal,
   Check,
   Code2,
+  Cpu,
   Monitor,
   Languages,
   CircleDot,
@@ -1200,6 +1203,8 @@ function AuthoringDialog({ project, target, focusUiId, onChange, onClose }: Auth
     const created: Asset =
       type === 'db'
         ? { id, name: 'DB Asset', type: 'db', data: JSON.stringify({ version: 1, columns: [], rows: [] }), properties: {} }
+        : type === 'compute'
+          ? makeComputeAsset('New Compute 3D', 'particles3d', id)
         : type === 'material'
         ? makeMaterial('New material', '#78aca0', id)
         : type === 'particle'
@@ -1371,6 +1376,8 @@ function AuthoringDialog({ project, target, focusUiId, onChange, onClose }: Auth
                     ? 'Sound / SFX / Music Synth'
                   : a?.type === 'model' && a.properties?.meshBuilder
                     ? 'Low-Poly CSG Mesh Builder'
+            : a?.type === 'compute'
+              ? 'Compute Shader Editor (3D/2D)'
             : a?.type === 'shader'
               ? 'Shader editor'
               : a?.type === 'script'
@@ -1387,6 +1394,8 @@ function AuthoringDialog({ project, target, focusUiId, onChange, onClose }: Auth
             ? CircleDot
             : a?.type === 'particle'
               ? Flame
+            : a?.type === 'compute'
+              ? Cpu
             : ['shader', 'script'].includes(a?.type || '')
               ? Code2
               : File
@@ -1412,7 +1421,7 @@ function AuthoringDialog({ project, target, focusUiId, onChange, onClose }: Auth
       }}
     >
       <div
-        className={(activeTarget === 'ui' || a?.type === 'graph' || a?.type === 'db' || a?.type === 'dialogue' || a?.type === 'sequence' || a?.type === 'plugin' || a?.type === 'material' || a?.type === 'shader' || (a?.type === 'model' && Boolean(a.properties?.meshBuilder))) ? 'mf-dialog mf-hud-dialog' : a?.type === 'particle' || a?.type === 'texture' || a?.type === 'prefab' || a?.type === 'model' || a?.type === 'audio' ? 'mf-dialog mf-particle-dialog' : a?.type === 'html' ? 'mf-dialog mf-hud-dialog mf-widget-dialog' : 'mf-dialog'}
+        className={(activeTarget === 'ui' || a?.type === 'graph' || a?.type === 'db' || a?.type === 'dialogue' || a?.type === 'sequence' || a?.type === 'plugin' || a?.type === 'material' || a?.type === 'shader' || a?.type === 'compute' || (a?.type === 'model' && Boolean(a.properties?.meshBuilder))) ? 'mf-dialog mf-hud-dialog' : a?.type === 'particle' || a?.type === 'texture' || a?.type === 'prefab' || a?.type === 'model' || a?.type === 'audio' ? 'mf-dialog mf-particle-dialog' : a?.type === 'html' ? 'mf-dialog mf-hud-dialog mf-widget-dialog' : 'mf-dialog'}
         role="dialog"
         aria-modal="true"
         aria-label={name}
@@ -1474,6 +1483,7 @@ function AuthoringDialog({ project, target, focusUiId, onChange, onClose }: Auth
                 </div>
               )}
               {a.type === 'shader' && <ShaderStudio a={a} changeA={changeA} />}
+              {a.type === 'compute' && <ComputeAssetEditor a={a} changeA={changeA} edit={edit} />}
               {a.type === 'script' && (
                 <Suspense fallback={<p>Loading code editor…</p>}>
                   <CodeEditor

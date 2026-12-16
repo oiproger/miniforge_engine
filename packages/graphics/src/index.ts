@@ -2226,6 +2226,8 @@ function applyModelAssetClips(model: any, asset: { properties?: Record<string, a
     animationThrottle = perf.animationThrottle !== false
     staticBatching = Boolean(perf.staticBatching)
     globalCullDist = Math.max(0, Number(perf.cullDistance ?? 0))
+    if (typeof perf.shadowsEnabled === 'boolean') r.shadows = perf.shadowsEnabled
+    if (typeof perf.anisotropy === 'number') (r as any).anisotropy = Math.max(1, Math.min(16, perf.anisotropy))
     ;(r as any).sortTransparent = env.sortTransparent !== false
     ;(r as any).softShadowHeight = Number(env.softShadowHeight ?? 0)
     ;(r as any).smoothShading = Boolean(env.smoothShading)

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Wifi, Users, Play, Square, Copy, Check, X, Server, Activity } from 'lucide-react'
-import type { MultiplayerMode, MultiplayerSettings, Project } from '../../../packages/project-schema/src'
+import type { MultiplayerMode, MultiplayerSettings, Project, RtcIceServerConfig } from '../../../packages/project-schema/src'
+import type { NetStats } from '../../../packages/runtime/src/net'
 import { previewGame } from '../../../packages/exporter/src'
 
 export const DEFAULT_MULTIPLAYER: MultiplayerSettings = {
@@ -32,10 +33,25 @@ export function MultiplayerStudio({
   }))
   const [copied, setCopied] = useState(false)
   const [dualRunning, setDualRunning] = useState(false)
+  const [liveStats, setLiveStats] = useState<{ host?: NetStats; client?: NetStats }>({})
   const hostFrameRef = useRef<HTMLIFrameElement | null>(null)
   const clientFrameRef = useRef<HTMLIFrameElement | null>(null)
 
   const patchCfg = (patch: Partial<MultiplayerSettings>) => setCfg((prev) => ({ ...prev, ...patch }))
+  const iceServers: RtcIceServerConfig[] = Array.isArray(cfg.rtcIceServers) ? cfg.rtcIceServers : []
+  const updateIceServer = (idx: number, patch: Partial<RtcIceServerConfig>) => {
+    const next = iceServers.map((s, i) => (i === idx ? { ...s, ...patch } : s))
+    patchCfg({ rtcIceServers: next })
+  }
+  const addIceServer = (preset: 'stun' | 'turn') => {
+    const entry: RtcIceServerConfig = preset === 'turn'
+      ? { urls: 'turn:turn.example.com:3478?transport=udp', username: '', credential: '' }
+      : { urls: 'stun:stun.l.google.com:19302' }
+    patchCfg({ rtcIceServers: [...iceServers, entry] })
+  }
+  const removeIceServer = (idx: number) => {
+    patchCfg({ rtcIceServers: iceServers.filter((_, i) => i !== idx) })
+  }
 
   useEffect(() => {
     if (!dualRunning || !hostFrameRef.current || !clientFrameRef.current) return
@@ -56,6 +72,11 @@ export function MultiplayerStudio({
 
     const relayNetMessage = (ev: MessageEvent) => {
       const d = ev.data
+      if (d && d.__miniforgeNetStats && d.stats) {
+        const key = d.role === 'host' ? 'host' : 'client'
+        setLiveStats((prev) => ({ ...prev, [key]: d.stats as NetStats }))
+        return
+      }
       if (!d || !d.__miniforgeNet) return
       const hostWin = hostFrameRef.current?.contentWindow
       const clientWin = clientFrameRef.current?.contentWindow
@@ -247,6 +268,61 @@ export function MultiplayerStudio({
                 />
               </label>
 
+              {cfg.mode === 'p2p-webrtc' && (
+                <div style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: 8, background: '#141a22', border: '1px solid var(--border)', fontSize: 12 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <strong>WebRTC ICE / STUN / TURN Servers</strong>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <select
+                        value={cfg.rtcIceTransportPolicy ?? 'all'}
+                        onChange={(e) => patchCfg({ rtcIceTransportPolicy: e.target.value as 'all' | 'relay' })}
+                        style={{ fontSize: 11.5 }}
+                        title="ICE Transport Policy"
+                      >
+                        <option value="all">ICE Policy: All (Direct + STUN + TURN)</option>
+                        <option value="relay">ICE Policy: Relay only (Force TURN)</option>
+                      </select>
+                      <button type="button" className="mf-btn" style={{ fontSize: 11 }} onClick={() => addIceServer('stun')}>+ STUN</button>
+                      <button type="button" className="mf-btn" style={{ fontSize: 11 }} onClick={() => addIceServer('turn')}>+ TURN</button>
+                    </div>
+                  </div>
+                  {iceServers.length === 0 ? (
+                    <div style={{ color: 'var(--muted)', fontSize: 11.5 }}>
+                      Default: <code>stun:stun.l.google.com:19302</code> for internet URLs (empty on LAN). Add TURN servers for NAT/firewall traversal across separate networks.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {iceServers.map((srv, idx) => (
+                        <div key={idx} style={{ display: 'grid', gridTemplateColumns: '2fr 1fr 1fr auto', gap: 6, alignItems: 'center' }}>
+                          <input
+                            value={Array.isArray(srv.urls) ? srv.urls.join(', ') : srv.urls}
+                            placeholder="stun:... or turn:host:3478"
+                            onChange={(e) => {
+                              const parts = e.target.value.split(',').map((x) => x.trim()).filter(Boolean)
+                              updateIceServer(idx, { urls: parts.length > 1 ? parts : (parts[0] || '') })
+                            }}
+                          />
+                          <input
+                            value={srv.username ?? ''}
+                            placeholder="username (TURN)"
+                            onChange={(e) => updateIceServer(idx, { username: e.target.value || undefined })}
+                          />
+                          <input
+                            type="password"
+                            value={srv.credential ?? ''}
+                            placeholder="credential (TURN)"
+                            onChange={(e) => updateIceServer(idx, { credential: e.target.value || undefined })}
+                          />
+                          <button type="button" className="mf-btn" style={{ fontSize: 11, padding: '4px 8px' }} onClick={() => removeIceServer(idx)}>
+                            <X size={12} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {cfg.mode === 'local-splitscreen' && (
                 <>
                   <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
@@ -317,6 +393,57 @@ export function MultiplayerStudio({
                     onChange={(e) => patchCfg({ simulatedPacketLoss: Number(e.target.value) })}
                   />
                 </label>
+              </div>
+
+              {/* WebRTC Route & Transport Diagnostics */}
+              <div style={{ padding: '10px 12px', borderRadius: 8, background: '#141a22', border: '1px solid var(--border)', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                  <strong>WebRTC Route Diagnostics</strong>
+                  <span style={{ color: 'var(--muted)', fontSize: 11 }}>
+                    ICE: {iceServers.length ? `${iceServers.length} custom server(s)` : 'default STUN'} · Policy: <code>{cfg.rtcIceTransportPolicy ?? 'all'}</code>
+                  </span>
+                </div>
+                {(() => {
+                  const rows = [
+                    ...(liveStats.host?.peerRoutes || []).map((r) => ({ side: 'Host', ...r })),
+                    ...(liveStats.client?.peerRoutes || []).map((r) => ({ side: 'Client', ...r })),
+                  ]
+                  if (!rows.length) {
+                    return (
+                      <div style={{ color: 'var(--muted)', fontSize: 11.5 }}>
+                        No active WebRTC peers yet. In live <code>p2p-webrtc</code> sessions, per-peer routes (<code>host</code>, <code>srflx</code>, <code>prflx</code>, <code>relay</code>, <code>ws-fallback</code>) are exposed via <code>api.net.getPeerRoutes()</code> and <code>api.net.getStats().peerRoutes</code>.
+                      </div>
+                    )
+                  }
+                  return (
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5 }}>
+                      <thead>
+                        <tr style={{ color: 'var(--muted)', textAlign: 'left', borderBottom: '1px solid var(--border)' }}>
+                          <th style={{ padding: '4px 6px' }}>Side</th>
+                          <th style={{ padding: '4px 6px' }}>Peer</th>
+                          <th style={{ padding: '4px 6px' }}>Transport</th>
+                          <th style={{ padding: '4px 6px' }}>Route</th>
+                          <th style={{ padding: '4px 6px' }}>Proto</th>
+                          <th style={{ padding: '4px 6px' }}>RTT</th>
+                          <th style={{ padding: '4px 6px' }}>ICE</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((r) => (
+                          <tr key={`${r.side}-${r.peerId}`} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                            <td style={{ padding: '4px 6px' }}>{r.side}</td>
+                            <td style={{ padding: '4px 6px', fontFamily: 'ui-monospace, monospace' }}>{r.peerId}</td>
+                            <td style={{ padding: '4px 6px' }}>{r.transport}</td>
+                            <td style={{ padding: '4px 6px', fontWeight: 600, color: r.route === 'host' ? '#86efac' : r.route === 'srflx' ? '#93c5fd' : r.route === 'relay' ? '#fbbf24' : '#f87171' }}>{r.route}</td>
+                            <td style={{ padding: '4px 6px' }}>{r.protocol ?? '—'}</td>
+                            <td style={{ padding: '4px 6px' }}>{typeof r.rttMs === 'number' ? `${r.rttMs} ms` : '—'}</td>
+                            <td style={{ padding: '4px 6px' }}>{r.iceConnectionState ?? '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )
+                })()}
               </div>
 
               {dualRunning ? (

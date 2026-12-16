@@ -42,8 +42,10 @@ async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Prom
 
 export class SteamManager {
   /** Local mock is strictly opt-in. Never silently emulate Steamworks in a shipped game. */
-  private readonly opts: { localDebug?: boolean; invoke?: SteamInvoke }
-  constructor(opts: { localDebug?: boolean; invoke?: SteamInvoke } = {}) { this.opts = opts }
+  private readonly opts: { localDebug?: boolean; invoke?: SteamInvoke; cloudSaves?: boolean }
+  constructor(opts: { localDebug?: boolean; invoke?: SteamInvoke; cloudSaves?: boolean } = {}) { this.opts = opts }
+
+  isCloudEnabled(): boolean { return this.opts.cloudSaves !== false }
 
   private get invoke(): SteamInvoke { return this.opts.invoke ?? invokeTauri }
 
@@ -71,7 +73,7 @@ export class SteamManager {
   private localCloudFallback = new Map<string, string>()
   private localAchievementsFallback = new Set<string>()
   private knownLobbies = new Map<string, SteamLobby>()
-  private pollTimer: number | null = null
+  private pollTimer: ReturnType<typeof setInterval> | null = null
   private lobbyHandlers = new Set<(lobby: SteamLobby | null) => void>()
   private inviteHandlers = new Set<(invite: SteamLobbyInvite) => void>()
   private pendingInvite?: SteamLobbyInvite
@@ -209,10 +211,10 @@ export class SteamManager {
   }
 
   private startNativeP2PPoll() {
-    if (this.pollTimer) window.clearInterval(this.pollTimer)
+    if (this.pollTimer) globalThis.clearInterval(this.pollTimer)
     let pending = false
     let nextLobbyUpdate = 0
-    this.pollTimer = window.setInterval(async () => {
+    this.pollTimer = globalThis.setInterval(async () => {
       const lobbyId = this.currentLobby?.id
       if (pending || !this.native || !this.initialized || (!lobbyId && Date.now() < nextLobbyUpdate)) return
       pending = true
@@ -289,6 +291,7 @@ export class SteamManager {
   }
 
   async listCloudFiles(): Promise<string[]> {
+    if (!this.isCloudEnabled()) return []
     return this.native ? (await this.invoke<string[]>('steam_cloud_list') ?? []) : this.cloudList()
   }
 
@@ -382,6 +385,10 @@ export class SteamManager {
   }
 
   async cloudWrite(filename: string, content: string): Promise<boolean> {
+    if (!this.isCloudEnabled()) {
+      this.log('cloudWrite', `${filename || '(empty)'} skipped (Steam Cloud disabled in project settings)`, 'warn')
+      return false
+    }
     if (!filename || !this.initialized) return false
     if (this.native) {
       const ok = await this.invoke<boolean>('steam_cloud_write', { filename, content })
@@ -397,6 +404,10 @@ export class SteamManager {
   }
 
   async cloudRead(filename: string): Promise<string | null> {
+    if (!this.isCloudEnabled()) {
+      this.log('cloudRead', `${filename || '(empty)'} skipped (Steam Cloud disabled in project settings)`, 'warn')
+      return null
+    }
     if (!filename || !this.initialized) return null
     if (this.native) {
       const res = await this.invoke<string | null>('steam_cloud_read', { filename })
@@ -411,6 +422,10 @@ export class SteamManager {
   }
 
   async cloudDelete(filename: string): Promise<boolean> {
+    if (!this.isCloudEnabled()) {
+      this.log('cloudDelete', `${filename || '(empty)'} skipped (Steam Cloud disabled in project settings)`, 'warn')
+      return false
+    }
     if (!filename || !this.initialized) return false
     if (this.native) {
       const ok = await this.invoke<boolean>('steam_cloud_delete', { filename })
@@ -423,8 +438,9 @@ export class SteamManager {
     return true
   }
 
+  /** @deprecated Use async `listCloudFiles()` instead — `cloudList()` returns `[]` in native Steam builds. */
   cloudList(): string[] {
-    if (!this.initialized || this.native) return [] // native listing is not implemented, never substitute local files
+    if (!this.isCloudEnabled() || !this.initialized || this.native) return [] // native listing is not implemented, never substitute local files
     const pref = this.cloudPrefix()
     const files: string[] = []
     try {
@@ -587,7 +603,7 @@ export class SteamManager {
 
   dispose() {
     if (this.pollTimer) {
-      window.clearInterval(this.pollTimer)
+      globalThis.clearInterval(this.pollTimer)
       this.pollTimer = null
     }
     void this.leaveLobby().catch(() => {})

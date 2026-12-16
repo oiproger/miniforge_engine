@@ -1,11 +1,13 @@
 import React, { useState } from 'react'
-import { Settings2, Upload, RotateCcw, Monitor, Globe, Package, ShieldCheck, AlertTriangle, CheckCircle2, Info, Wrench } from 'lucide-react'
+import { Settings2, Upload, RotateCcw, Monitor, Globe, Package, ShieldCheck, AlertTriangle, CheckCircle2, Info, Wrench, Smartphone } from 'lucide-react'
 import {
   auditProject,
   defaultExportSettings,
+  DEFAULT_CROSS_PLATFORM_EXPORT_SETTINGS,
   removeUnusedTextures,
   type AuditFinding,
   type AuditReport,
+  type CrossPlatformExportSettings,
   type ExportSettingsConfig,
   type Project,
 } from '../../../packages/project-schema/src'
@@ -32,11 +34,26 @@ export function ExportSettingsPanel({
   // v3.3 Pre-Export Audit
   const [audit, setAudit] = useState<AuditReport | null>(null)
 
+  const xpCfg: CrossPlatformExportSettings = {
+    ...DEFAULT_CROSS_PLATFORM_EXPORT_SETTINGS,
+    ...(p.settings.crossPlatformExport || {}),
+  }
+
   const patchCfg = (patch: Partial<ExportSettingsConfig>) => {
     edit((n) => {
       n.settings.export = {
         ...defaultExportSettings(n),
         ...(n.settings.export || {}),
+        ...patch,
+      }
+    })
+  }
+
+  const patchXp = (patch: Partial<CrossPlatformExportSettings>) => {
+    edit((n) => {
+      n.settings.crossPlatformExport = {
+        ...DEFAULT_CROSS_PLATFORM_EXPORT_SETTINGS,
+        ...(n.settings.crossPlatformExport || {}),
         ...patch,
       }
     })
@@ -262,6 +279,90 @@ export function ExportSettingsPanel({
             style={{ width: 64, height: 28, padding: 2 }}
           />
         </Field>
+      </div>
+
+      {/* Cross-Platform Export (PWA / Mobile / VR / Offline) */}
+      <div style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 12, background: 'var(--panel)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <strong style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6, color: '#38bdf8' }}>
+          <Smartphone size={13} /> Cross-Platform Export (PWA / Mobile / VR)
+        </strong>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+          <Field label="PWA Theme Color">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                type="color"
+                value={xpCfg.pwaThemeColor}
+                onChange={(e) => patchXp({ pwaThemeColor: e.target.value })}
+                style={{ width: 52, height: 26, padding: 2 }}
+              />
+              <span style={{ fontSize: 11, color: 'var(--muted)', fontFamily: 'monospace' }}>{xpCfg.pwaThemeColor}</span>
+            </div>
+          </Field>
+          <Field label="PWA Background Color">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                type="color"
+                value={xpCfg.pwaBackgroundColor}
+                onChange={(e) => patchXp({ pwaBackgroundColor: e.target.value })}
+                style={{ width: 52, height: 26, padding: 2 }}
+              />
+              <span style={{ fontSize: 11, color: 'var(--muted)', fontFamily: 'monospace' }}>{xpCfg.pwaBackgroundColor}</span>
+            </div>
+          </Field>
+          <Field label="PWA Display Mode">
+            <select
+              value={xpCfg.pwaDisplay}
+              onChange={(e) => patchXp({ pwaDisplay: e.target.value as CrossPlatformExportSettings['pwaDisplay'] })}
+            >
+              <option value="standalone">Standalone</option>
+              <option value="fullscreen">Fullscreen</option>
+              <option value="minimal-ui">Minimal UI</option>
+            </select>
+          </Field>
+          <Field label="PWA Orientation">
+            <select
+              value={xpCfg.pwaOrientation}
+              onChange={(e) => patchXp({ pwaOrientation: e.target.value as CrossPlatformExportSettings['pwaOrientation'] })}
+            >
+              <option value="any">Any</option>
+              <option value="landscape">Landscape</option>
+              <option value="portrait">Portrait</option>
+            </select>
+          </Field>
+        </div>
+        <Field label="Mobile Capacitor App ID (optional override)">
+          <input
+            value={xpCfg.mobileCapacitorAppId || ''}
+            placeholder={cfg.identifier || 'dev.miniforge.app'}
+            onChange={(e) => patchXp({ mobileCapacitorAppId: e.target.value })}
+          />
+        </Field>
+        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', paddingTop: 2 }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={xpCfg.vrAutoPrompt}
+              onChange={(e) => patchXp({ vrAutoPrompt: e.target.checked })}
+            />
+            Auto-prompt VR in Play / WebXR
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={xpCfg.vrAllowDesktopEmulator}
+              onChange={(e) => patchXp({ vrAllowDesktopEmulator: e.target.checked })}
+            />
+            Allow Desktop VR Emulator
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={xpCfg.offlineCacheEnabled}
+              onChange={(e) => patchXp({ offlineCacheEnabled: e.target.checked })}
+            />
+            Offline Service Worker Cache (PWA)
+          </label>
+        </div>
       </div>
 
       {/* v3.3 Pre-Export Audit */}

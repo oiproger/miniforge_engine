@@ -82,6 +82,21 @@ export interface NetPacket {
   payload?: any
 }
 
+export type WebRtcRouteType = 'host' | 'srflx' | 'prflx' | 'relay' | 'ws-fallback' | 'connecting' | 'unknown'
+
+export interface PeerRouteInfo {
+  peerId: string
+  transport: 'webrtc' | 'ws-fallback' | 'connecting'
+  route: WebRtcRouteType
+  localCandidateType?: string
+  remoteCandidateType?: string
+  protocol?: string
+  rttMs?: number
+  dataChannelState?: string
+  iceConnectionState?: string
+  updatedAt: number
+}
+
 export interface NetStats {
   mode: MultiplayerMode
   connected: boolean
@@ -94,6 +109,8 @@ export interface NetStats {
   rxPackets: number
   droppedPackets: number
   lastError?: string
+  /** Active WebRTC / fallback route per remote peer (populated in p2p-webrtc mode). */
+  peerRoutes?: PeerRouteInfo[]
 }
 
 export interface NetConnectOptions {
@@ -107,6 +124,10 @@ export interface NetConnectOptions {
   simulatedPacketLoss?: number
   /** v3.2 Lobby QoL: capacity / password / discovery metadata for the room. */
   lobby?: NetLobbyOptions
+  /** Custom WebRTC ICE servers (STUN/TURN) overriding project defaults. */
+  rtcIceServers?: RTCIceServer[]
+  /** Optional WebRTC ICE transport policy ('all' or 'relay' for forced TURN). */
+  rtcIceTransportPolicy?: RTCIceTransportPolicy
 }
 
 export interface NetLobbyOptions {
@@ -162,6 +183,10 @@ export class NetManager {
   protocolVersion: number = PROTOCOL_VERSION
   /** Project identity advertised for host-side compatibility checks (set by the runtime). */
   clientInfo: { pid?: string; pn?: string } | null = null
+  /** Default WebRTC ICE servers from project settings (overridable per connect()). */
+  defaultRtcIceServers: RTCIceServer[] | null = null
+  /** Default WebRTC ICE transport policy ('all' | 'relay') from project settings. */
+  defaultRtcIceTransportPolicy: RTCIceTransportPolicy | undefined = undefined
 
   private peers = new Map<string, NetPeer>()
   private bc: BroadcastChannel | null = null
@@ -172,6 +197,10 @@ export class NetManager {
   private unsubSteamLobby: (() => void) | null = null
   private ws: WebSocket | null = null
   private rtcPeers = new Map<string, { pc: RTCPeerConnection; dc?: RTCDataChannel; pendingIce?: RTCIceCandidateInit[] }>()
+  private peerRoutes = new Map<string, PeerRouteInfo>()
+  private activeRtcIceServers: RTCIceServer[] | null = null
+  private activeRtcIceTransportPolicy: RTCIceTransportPolicy | undefined = undefined
+  private routePollTimer: ReturnType<typeof setInterval> | null = null
   private rpcHandlers = new Map<string, Set<RpcHandler>>()
   private joinHandlers = new Set<PeerHandler>()
   private leaveHandlers = new Set<PeerHandler>()
@@ -477,7 +506,12 @@ export class NetManager {
     return [...this.peers.values()]
   }
 
+  getPeerRoutes(): PeerRouteInfo[] {
+    return [...this.peerRoutes.values()].map((r) => ({ ...r }))
+  }
+
   getStats(): NetStats {
+    const routes = this.mode === 'p2p-webrtc' || this.peerRoutes.size > 0 ? this.getPeerRoutes() : undefined
     return {
       mode: this.mode,
       connected: this.connected,
@@ -490,6 +524,7 @@ export class NetManager {
       rxPackets: this.rxPackets,
       droppedPackets: this.droppedPackets,
       lastError: this.lastError || undefined,
+      ...(routes ? { peerRoutes: routes } : {}),
     }
   }
 
@@ -576,6 +611,10 @@ export class NetManager {
     this.room = (opts.room || this.room || 'lobby-1').trim()
     this.peerName = opts.name || `Player-${this.peerId.slice(-4)}`
     this.lobbyOpts = opts.lobby || null
+    this.activeRtcIceServers = Array.isArray(opts.rtcIceServers) && opts.rtcIceServers.length > 0
+      ? opts.rtcIceServers
+      : (Array.isArray(this.defaultRtcIceServers) && this.defaultRtcIceServers.length > 0 ? this.defaultRtcIceServers : null)
+    this.activeRtcIceTransportPolicy = opts.rtcIceTransportPolicy ?? this.defaultRtcIceTransportPolicy
     this.lobbySelfReady = false
     // Microsecond room-join stamp: two peers may connect within the same
     // millisecond, and the earliest-joiner host election must stay deterministic.
@@ -829,6 +868,7 @@ export class NetManager {
         if (this.pingTimer !== null) { this.timers().clearInterval(this.pingTimer); this.pingTimer = null }
         for (const entry of this.rtcPeers.values()) { try { entry.dc?.close(); entry.pc.close() } catch {} }
         this.rtcPeers.clear()
+        this.peerRoutes.clear()
         for (const pid of [...this.peers.keys()]) if (pid !== this.peerId) {
           this.peers.delete(pid)
           for (const fn of this.leaveHandlers) fn(pid)
@@ -978,6 +1018,7 @@ export class NetManager {
           if (this.peers.delete(pkt.from)) {
             const entry = this.rtcPeers.get(pkt.from)
             if (entry) { try { entry.dc?.close(); entry.pc.close() } catch {}; this.rtcPeers.delete(pkt.from) }
+            this.peerRoutes.delete(pkt.from)
             this.recomputeHost()
             for (const fn of this.leaveHandlers) fn(pkt.from)
           }
@@ -1005,6 +1046,7 @@ export class NetManager {
               this.peers.delete(existing)
               const entry = this.rtcPeers.get(existing)
               if (entry) { try { entry.dc?.close(); entry.pc.close() } catch {}; this.rtcPeers.delete(existing) }
+              this.peerRoutes.delete(existing)
               for (const fn of this.leaveHandlers) fn(existing)
             }
           }
@@ -1085,16 +1127,169 @@ export class NetManager {
     }
   }
 
+  private resolveRtcConfiguration(): RTCConfiguration {
+    const custom = this.activeRtcIceServers
+    const iceServers: RTCIceServer[] = custom && custom.length > 0
+      ? custom
+          .filter((s) => s && (typeof s.urls === 'string' ? s.urls.trim() : Array.isArray(s.urls) && s.urls.length > 0))
+          .map((s) => ({
+            urls: s.urls,
+            ...(s.username ? { username: s.username } : {}),
+            ...(s.credential ? { credential: s.credential } : {}),
+          }))
+      : (isLanAddress(this.activeUrl) ? [] : [{ urls: 'stun:stun.l.google.com:19302' }])
+    const config: RTCConfiguration = { iceServers }
+    if (this.activeRtcIceTransportPolicy === 'relay' || this.activeRtcIceTransportPolicy === 'all') {
+      config.iceTransportPolicy = this.activeRtcIceTransportPolicy
+    }
+    return config
+  }
+
+  private ensureRoutePolling() {
+    if (this.routePollTimer || this.mode !== 'p2p-webrtc') return
+    this.routePollTimer = globalThis.setInterval(() => {
+      if (!this.connected || this.mode !== 'p2p-webrtc') return
+      void this.refreshWebRtcRoutes()
+    }, 2000)
+  }
+
+  private classifyRoute(localType?: string, remoteType?: string): WebRtcRouteType {
+    const l = (localType || '').toLowerCase()
+    const r = (remoteType || '').toLowerCase()
+    if (l === 'relay' || r === 'relay') return 'relay'
+    if (l === 'srflx' || r === 'srflx') return 'srflx'
+    if (l === 'prflx' || r === 'prflx') return 'prflx'
+    if (l === 'host' || r === 'host') return 'host'
+    return 'unknown'
+  }
+
+  async refreshWebRtcRoutes(): Promise<PeerRouteInfo[]> {
+    const now = Date.now()
+    const peerIds = new Set<string>([...this.rtcPeers.keys()])
+    for (const pid of this.peers.keys()) {
+      if (pid !== this.peerId) peerIds.add(pid)
+    }
+    for (const stale of [...this.peerRoutes.keys()]) {
+      if (!peerIds.has(stale)) this.peerRoutes.delete(stale)
+    }
+    for (const pid of peerIds) {
+      const entry = this.rtcPeers.get(pid)
+      const dcState = entry?.dc?.readyState
+      const iceState = entry?.pc?.iceConnectionState
+      if (!entry) {
+        this.peerRoutes.set(pid, {
+          peerId: pid,
+          transport: this.mode === 'p2p-webrtc' ? 'ws-fallback' : 'connecting',
+          route: this.mode === 'p2p-webrtc' ? 'ws-fallback' : 'connecting',
+          updatedAt: now,
+        })
+        continue
+      }
+      const isFailed = iceState === 'failed' || iceState === 'disconnected' || iceState === 'closed'
+      const dcOpen = dcState === 'open'
+      let info: PeerRouteInfo = {
+        peerId: pid,
+        transport: dcOpen ? 'webrtc' : isFailed ? 'ws-fallback' : 'connecting',
+        route: dcOpen ? 'unknown' : isFailed ? 'ws-fallback' : 'connecting',
+        dataChannelState: dcState,
+        iceConnectionState: iceState,
+        updatedAt: now,
+      }
+      if (typeof entry.pc.getStats === 'function') {
+        try {
+          const stats = await entry.pc.getStats()
+          let selectedPairId: string | undefined
+          let selectedPair: any = null
+          const candidates = new Map<string, any>()
+          stats.forEach((report: any) => {
+            if (!report || typeof report !== 'object') return
+            if (report.type === 'local-candidate' || report.type === 'remote-candidate') {
+              candidates.set(report.id, report)
+            } else if (report.type === 'transport' && report.selectedCandidatePairId) {
+              selectedPairId = report.selectedCandidatePairId
+            }
+          })
+          stats.forEach((report: any) => {
+            if (!report || report.type !== 'candidate-pair') return
+            if (selectedPairId && report.id === selectedPairId) {
+              selectedPair = report
+            } else if (!selectedPair && (report.selected === true || (report.nominated === true && report.state === 'succeeded'))) {
+              selectedPair = report
+            }
+          })
+          if (selectedPair) {
+            const localCand = candidates.get(selectedPair.localCandidateId)
+            const remoteCand = candidates.get(selectedPair.remoteCandidateId)
+            const localType = localCand?.candidateType
+            const remoteType = remoteCand?.candidateType
+            const route = dcOpen || !isFailed ? this.classifyRoute(localType, remoteType) : 'ws-fallback'
+            info = {
+              peerId: pid,
+              transport: dcOpen ? 'webrtc' : isFailed ? 'ws-fallback' : 'connecting',
+              route: dcOpen ? route : isFailed ? 'ws-fallback' : (route !== 'unknown' ? route : 'connecting'),
+              localCandidateType: localType,
+              remoteCandidateType: remoteType,
+              protocol: localCand?.protocol || remoteCand?.protocol,
+              rttMs: typeof selectedPair.currentRoundTripTime === 'number'
+                ? Math.round(selectedPair.currentRoundTripTime * 1000)
+                : undefined,
+              dataChannelState: dcState,
+              iceConnectionState: iceState,
+              updatedAt: now,
+            }
+          }
+        } catch {
+          /* ignore stats read errors on closing connections */
+        }
+      }
+      this.peerRoutes.set(pid, info)
+    }
+    return this.getPeerRoutes()
+  }
+
+  private bindRtcDiagnostics(remotePeerId: string, pc: RTCPeerConnection, dc?: RTCDataChannel) {
+    this.peerRoutes.set(remotePeerId, {
+      peerId: remotePeerId,
+      transport: dc?.readyState === 'open' ? 'webrtc' : 'connecting',
+      route: dc?.readyState === 'open' ? 'unknown' : 'connecting',
+      dataChannelState: dc?.readyState,
+      iceConnectionState: pc.iceConnectionState,
+      updatedAt: Date.now(),
+    })
+    pc.oniceconnectionstatechange = () => {
+      if (this.rtcPeers.get(remotePeerId)?.pc !== pc) return
+      void this.refreshWebRtcRoutes()
+    }
+    if (dc) {
+      dc.onopen = () => {
+        if (this.rtcPeers.get(remotePeerId)?.pc !== pc) return
+        void this.refreshWebRtcRoutes()
+      }
+      dc.onclose = () => {
+        if (this.rtcPeers.get(remotePeerId)?.pc !== pc) return
+        void this.refreshWebRtcRoutes()
+      }
+    }
+    this.ensureRoutePolling()
+  }
+
   private rtcError(id: string, error: unknown) {
     if (!this.connected || !this.rtcPeers.has(id)) return
     this.lastError = 'WebRTC negotiation failed, using relay: ' + String(error)
+    this.peerRoutes.set(id, {
+      peerId: id,
+      transport: 'ws-fallback',
+      route: 'ws-fallback',
+      updatedAt: Date.now(),
+    })
   }
 
   private async initiateWebRTC(remotePeerId: string) {
     if (typeof RTCPeerConnection === 'undefined' || this.rtcPeers.has(remotePeerId)) return
-    const pc = new RTCPeerConnection({ iceServers: isLanAddress(this.activeUrl) ? [] : [{ urls: 'stun:stun.l.google.com:19302' }] })
+    const pc = new RTCPeerConnection(this.resolveRtcConfiguration())
     const dc = pc.createDataChannel('miniforge-net', { ordered: true })
     this.rtcPeers.set(remotePeerId, { pc, dc })
+    this.bindRtcDiagnostics(remotePeerId, pc, dc)
     dc.onmessage = (ev) => {
       if (this.rtcPeers.get(remotePeerId)?.pc !== pc) return
       try {
@@ -1117,11 +1312,13 @@ export class NetManager {
     if (typeof RTCPeerConnection === 'undefined' || !signal) return
     let entry = this.rtcPeers.get(remotePeerId)
     if (!entry) {
-      const pc = new RTCPeerConnection({ iceServers: isLanAddress(this.activeUrl) ? [] : [{ urls: 'stun:stun.l.google.com:19302' }] })
+      const pc = new RTCPeerConnection(this.resolveRtcConfiguration())
       entry = { pc }
       this.rtcPeers.set(remotePeerId, entry)
+      this.bindRtcDiagnostics(remotePeerId, pc)
       pc.ondatachannel = (ev) => {
         entry!.dc = ev.channel
+        this.bindRtcDiagnostics(remotePeerId, pc, ev.channel)
         ev.channel.onmessage = (m) => {
           if (this.rtcPeers.get(remotePeerId) !== entry) return
           try {
@@ -1232,7 +1429,12 @@ export class NetManager {
       try { entry.dc?.close() } catch {}
       try { entry.pc.close() } catch {}
     }
+    if (this.routePollTimer) {
+      globalThis.clearInterval(this.routePollTimer)
+      this.routePollTimer = null
+    }
     this.rtcPeers.clear()
+    this.peerRoutes.clear()
     this.peers.clear()
     this.trackedHostId = ''
     this.lobbyState = null

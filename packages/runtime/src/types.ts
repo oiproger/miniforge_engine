@@ -5,7 +5,7 @@ import type { PostProcessOptions, ProceduralSkyOptions, SkyboxFaces, RenderWorld
 import type { PlatformAdapter } from '../../platform-sdk/src'
 import type { Events, ScriptLifecycle } from './lifecycle'
 import type { Input } from './input'
-import type { LanDiscoveredGame, LanServerInfo, LobbyRoomInfo, LobbyState, MultiplayerMode, NetChatMessage, NetConnectOptions, NetPeer, NetStats } from './net'
+import type { LanDiscoveredGame, LanServerInfo, LobbyRoomInfo, LobbyState, MultiplayerMode, NetChatMessage, NetConnectOptions, NetPeer, NetStats, PeerRouteInfo } from './net'
 import type { SteamLobby, SteamLobbyInvite, SteamLogEntry, SteamUserInfo } from './steam'
 import type { AudioBus, AudioPlayOptions } from './audio'
 import type { Tween } from './tween'
@@ -572,6 +572,114 @@ export interface GameAPI {
   save: { set(key: string, value: unknown): Promise<void>; get(key: string): Promise<any> }
   /** Localized string lookup with parameter interpolation. */
   t(key: string, params?: Record<string, unknown>): string
+  /** Miniforge 4.0 modular kernel & decoupled simulation clock controls. */
+  engine?: EngineRuntimeAPI
+  /** Miniforge 4.0 device capability probe & backend selector. */
+  capabilities?: CapabilitiesAPI
+  /** Miniforge 4.0 performance profile controller (Low/Balanced/High/VR). */
+  performance?: PerformanceAPI
+  /** Miniforge 4.0 unified RU/EN localization registry. */
+  i18n?: I18nAPI
+  /** Miniforge 4.0 GPU (WebGPU/WGSL) + CPU fallback compute subsystem. */
+  compute?: ComputeAPI
+  /** Miniforge 4.0 WebXR / VR & Desktop VR Emulator subsystem. */
+  xr?: XRAPI
+  /** Miniforge 4.0 Virtual Labs (sensors, oscilloscope, experiment logging & CSV/JSON export). */
+  lab?: LabAPI
+  /** Miniforge 4.0 Interactive 3D World-Space UI (mouse raycast click/scroll + keyboard focus). */
+  ui3d?: WorldUIAPI
+  /** Miniforge 4.0 Education Platform (assignments, auto-verification, progress & reports). */
+  edu?: EducationAPI
+}
+
+export interface EducationAPI {
+  completeTask(taskId: string, note?: string): boolean
+  reportMetric(key: string, value: number | string | boolean): void
+  getProgress(): import('./education').EduProgressSummary | null
+  getScore(): number
+  isPassed(): boolean
+  useHint(taskId: string): string | null
+  getReport(): import('./education').EduAssignmentReport | null
+  getClassroomInfo(): import('../../project-schema/src').ClassroomHubSettings | null
+  createSubmission(options?: { studentId?: string; studentName?: string; studentGroup?: string; includeProjectSnapshot?: boolean }): import('./hub').HubSubmissionBundle | null
+}
+
+export interface EngineRuntimeAPI {
+  version: string
+  getClockSnapshot(): import('./architecture').SimulationClockSnapshot
+  setFixedStepHz(hz: number): number
+  setTimeScale(scale: number): number
+  pauseSimulation(): void
+  resumeSimulation(): void
+  stepSimulation(): number
+  listSubsystems(): import('./architecture').EngineSubsystemSummary[]
+}
+
+export interface CapabilitiesAPI {
+  probe(): Promise<import('./capabilities').DeviceCapabilities>
+  getCached(): import('./capabilities').DeviceCapabilities | null
+  selectComputeBackend(preferred?: 'auto' | 'webgpu' | 'cpu-worker' | 'cpu-sync'): import('./capabilities').ComputeBackendChoice
+  selectGraphicsMode(preferWebGPU?: boolean): import('./capabilities').GraphicsModeChoice
+  recommendPerformanceProfile(xrRequested?: boolean): import('../../project-schema/src').PerformanceProfileId
+}
+
+export interface PerformanceAPI {
+  getProfile(): import('../../project-schema/src').PerformanceProfileId
+  getSpec(): import('./performance').PerformanceProfileSpec
+  applyProfile(
+    profile: import('../../project-schema/src').PerformanceProfileId,
+    overrides?: Partial<import('../../project-schema/src').PerformanceSettings>,
+  ): import('./performance').PerformanceProfileSpec
+}
+
+export interface ComputeAPI {
+  init(): Promise<import('./capabilities').ComputeBackendChoice>
+  getBackend(): import('./capabilities').ComputeBackendChoice
+  createBuffer(desc: import('./compute').ComputeBufferDescriptor): import('./compute').ComputeBufferHandle
+  writeBuffer(handle: import('./compute').ComputeBufferHandle, data: ArrayBufferView, byteOffset?: number): void
+  createPipeline(desc: import('./compute').ComputePipelineDescriptor): Promise<import('./compute').ComputePipelineHandle>
+  dispatchPasses(
+    passes: import('./compute').ComputeDispatchPass[],
+    label?: string,
+  ): Promise<import('./compute').ComputeProfileSample>
+  readBuffer(handle: import('./compute').ComputeBufferHandle): Promise<Uint8Array>
+  readFloat32(handle: import('./compute').ComputeBufferHandle): Promise<Float32Array>
+  disposeBuffer(handle: import('./compute').ComputeBufferHandle): void
+  getProfileHistory(): import('./compute').ComputeProfileSample[]
+  createSimulation(
+    preset: import('./compute').SimulationPresetId,
+    options?: Record<string, any>,
+  ): Promise<import('./compute').ScientificSimulation>
+  /** List all compute shader assets in the project. */
+  listAssets(): Array<{ id: string; name: string; dimension: string }>
+  /** Execute a user-authored compute shader asset (1D/2D/3D) on WebGPU or sandboxed CPU fallback. */
+  runAsset(
+    idOrName: string,
+    uniformsOverride?: Record<string, number>,
+    passes?: number,
+  ): Promise<import('./compute').ComputeAssetRunResult>
+  /** Set a numeric uniform parameter on a compute shader asset. */
+  setUniform(idOrName: string, name: string, value: number): Promise<void>
+  /** Read a numeric uniform parameter from a compute shader asset. */
+  getUniform(idOrName: string, name: string): Promise<number | undefined>
+  /** Read a Float32 storage buffer binding from a compute shader asset. */
+  readAssetBuffer(idOrName: string, binding?: number): Promise<Float32Array>
+  /** Write data into a storage buffer binding of a compute shader asset. */
+  writeAssetBuffer(idOrName: string, binding: number, data: ArrayBufferView): Promise<void>
+  /** Reset all buffers of a compute shader asset back to initial state. */
+  resetAsset(idOrName: string): Promise<void>
+  /** Apply 3D positions [x, y, z, ...] from a compute asset buffer directly to 3D scene entities by tag or IDs. */
+  applyToScene(
+    idOrName: string,
+    opts?: { tag?: string; entityIds?: string[]; binding?: number; stride?: number; scale?: number },
+  ): Promise<number>
+}
+
+export interface I18nAPI {
+  getLocale(): import('../../project-schema/src').LocaleCode
+  setLocale(locale: string): import('../../project-schema/src').LocaleCode
+  t(key: string, params?: Record<string, string | number | boolean>): string
+  registerMessages(locale: string, messages: Record<string, string>): void
 }
 
 export interface GameOptions {
@@ -616,6 +724,10 @@ export interface NetAPI {
   isConnected(): boolean
   getLastError(): string
   getStats(): NetStats
+  /** Active WebRTC / fallback route per remote peer (host / srflx / prflx / relay / ws-fallback). */
+  getPeerRoutes(): PeerRouteInfo[]
+  /** Poll RTCPeerConnection.getStats() to refresh active WebRTC routes for all remote peers. */
+  refreshPeerRoutes(): Promise<PeerRouteInfo[]>
   isHost(): boolean
   peerId(): string
   room(): string
@@ -679,9 +791,11 @@ export interface SteamAPI {
   listAchievements(): string[]
   setRichPresence(key: string, value: string): Promise<boolean>
   clearRichPresence(): Promise<void>
+  isCloudEnabled(): boolean
   cloudWrite(filename: string, content: string): Promise<boolean>
   cloudRead(filename: string): Promise<string | null>
   cloudDelete(filename: string): Promise<boolean>
+  /** @deprecated Use async `listCloudFiles()` instead — `cloudList()` returns `[]` in native Steam builds. */
   cloudList(): string[]
   listCloudFiles(): Promise<string[]>
   relayStatus(): Promise<string | null>
@@ -699,4 +813,70 @@ export interface SteamAPI {
   setLobbyData(key: string, value: string): Promise<boolean>
   getLobby(): SteamLobby | null
   getLogs(): SteamLogEntry[]
+}
+
+export interface XRAPI {
+  isSupported(): Promise<boolean>
+  isActive(): boolean
+  getMode(): import('./xr').XRMode
+  enterVR(opts?: { emulator?: boolean }): Promise<import('./xr').XRMode>
+  exitVR(): Promise<void>
+  getRigPosition(): Vec3
+  setRigPosition(pos: Vec3): void
+  getHeadPose(): import('./xr').XRPose
+  getController(hand: import('./xr').XRHandedness): import('./xr').XRControllerState
+  getTeleportArc(): import('./xr').XRTeleportArc
+  teleportTo(target: Vec3): boolean
+  snapTurn(degrees?: number): number
+  grab(hand: import('./xr').XRHandedness, entityId?: string): string | null
+  release(hand: import('./xr').XRHandedness): boolean
+  raycastPanels(hand: import('./xr').XRHandedness): import('./xr').XRPanelHit | null
+  clickPanel(hand: import('./xr').XRHandedness): import('./xr').XRPanelHit | null
+  setPanelText(entityId: string, text: string): void
+  setEmulatorInput(patch: import('./xr').XREmulatorInputPatch): void
+  getSettings(): Required<import('../../project-schema/src').XRSettings>
+  updateSettings(patch: Partial<import('../../project-schema/src').XRSettings>): void
+}
+
+export interface LabAPI {
+  registerChannel(def: Partial<import('./lab').LabChannelDef> & { id: string }): import('./lab').LabChannelDef
+  removeChannel(channelId: string): boolean
+  listChannels(): import('./lab').LabChannelDef[]
+  recordSample(channelId: string, value: number, timeSec?: number): import('./lab').LabSamplePoint | null
+  addAnnotation(label: string, channelId?: string): import('./lab').LabAnnotation
+  getAnnotations(): import('./lab').LabAnnotation[]
+  startRecording(resetTime?: boolean): void
+  stopRecording(): void
+  isRecording(): boolean
+  clearData(): void
+  getTime(): number
+  getSeries(channelId: string, maxPoints?: number): import('./lab').LabSamplePoint[]
+  getLatest(channelId: string): number | null
+  getStats(channelId: string): import('./lab').LabChannelStats
+  getAllStats(): Record<string, import('./lab').LabChannelStats>
+  exportCSV(channelIds?: string[]): string
+  exportJSON(title?: string): string
+  listApparatus(): import('./lab').LabApparatusRuntimeInfo[]
+  setApparatusParam(entityId: string, key: string, value: number): boolean
+  setApparatusRunning(entityId: string, running: boolean): boolean
+  resetApparatus(entityId?: string): void
+  setParameter(key: string, value: number, entityId?: string): boolean
+  resetExperiment(entityId?: string): void
+  loadPreset(presetId: string, params?: Record<string, number>): boolean
+  getSettings(): Required<import('../../project-schema/src').LabSettings>
+  updateSettings(patch: Partial<import('../../project-schema/src').LabSettings>): void
+}
+
+export interface WorldUIAPI {
+  setText(entityId: string, widgetId: string, text: string): boolean
+  setValue(entityId: string, widgetId: string, value: number | boolean | string): boolean
+  getValue(entityId: string, widgetId: string): number | boolean | string | undefined
+  appendLog(entityId: string, line: string, widgetId?: string): boolean
+  scroll(entityId: string, deltaY: number): number
+  focus(entityId: string, widgetId?: string): boolean
+  blur(): void
+  getFocused(): { entityId: string | null; widgetId: string | null }
+  redraw(entityId?: string): void
+  setVisible(entityId: string, visible: boolean): boolean
+  setSourceScreen(entityId: string, screenId: string): boolean
 }

@@ -7,3 +7,5 @@ target/
 apps/editor/public/engine/
 packages/graphics/src/device.generated.js
 apps/editor/public/assimpjs.wasm
+.DS_Store
+package-lock.json
