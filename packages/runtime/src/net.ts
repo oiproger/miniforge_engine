@@ -2,6 +2,9 @@ import type { Vec3 } from '../../project-schema/src'
 
 import type { SteamManager } from './steam'
 
+/** Wire-protocol version for multiplayer compatibility checks. Peers advertise it in join/welcome packets. */
+export const PROTOCOL_VERSION = 3
+
 export type MultiplayerMode = 'singleplayer' | 'local-splitscreen' | 'p2p-webrtc' | 'client-server-ws' | 'steam-p2p'
 
 export interface NetPeer {
@@ -155,6 +158,10 @@ export class NetManager {
   connected: boolean = false
   simulatedLatencyMs: number = 0
   simulatedPacketLoss: number = 0
+  /** Wire-protocol version advertised in join/welcome packets (overridable for tests). */
+  protocolVersion: number = PROTOCOL_VERSION
+  /** Project identity advertised for host-side compatibility checks (set by the runtime). */
+  clientInfo: { pid?: string; pn?: string } | null = null
 
   private peers = new Map<string, NetPeer>()
   private bc: BroadcastChannel | null = null
@@ -188,11 +195,24 @@ export class NetManager {
   private lobbyStartHandlers = new Set<() => void>()
   private lobbyDeniedHandlers = new Set<(reason: string) => void>()
   private lobbyAuthPending = false
+  private lastResyncRequest = 0
   private lobbyState: LobbyState | null = null
   /** Room-join timestamp used for deterministic earliest-joiner host election. */
   private selfSince = 0
   /** Room creator reported by the relay (authoritative lobby host). */
   private relayHostId = ''
+  /** Host id tracked to detect host migration (host left / re-election). */
+  private trackedHostId = ''
+  private hostChangeHandlers = new Set<(newHostId: string, oldHostId: string) => void>()
+  private resyncHandlers = new Set<() => void>()
+
+  constructor() {
+    // Incoming resync requests (guest → host) fire the resync handlers;
+    // the runtime subscribes via onResyncRequest to rebuild full state.
+    this.onRpc('resync:request', () => {
+      if (this.isHost) for (const fn of this.resyncHandlers) fn()
+    })
+  }
 
   /** window timers when available; globalThis keeps Node-side tests working. */
   private timers(): Pick<typeof window, 'setTimeout' | 'clearTimeout' | 'setInterval' | 'clearInterval'> {
@@ -241,6 +261,30 @@ export class NetManager {
   onLobbyDenied(handler: (reason: string) => void): () => void {
     this.lobbyDeniedHandlers.add(handler)
     return () => this.lobbyDeniedHandlers.delete(handler)
+  }
+
+  /** Subscribe to host migration (fired on every surviving peer when the host id changes). */
+  onHostChange(handler: (newHostId: string, oldHostId: string) => void): () => void {
+    this.hostChangeHandlers.add(handler)
+    return () => this.hostChangeHandlers.delete(handler)
+  }
+
+  /** Subscribe to full-resync requests (fired on the authoritative host). */
+  onResyncRequest(handler: () => void): () => void {
+    this.resyncHandlers.add(handler)
+    return () => this.resyncHandlers.delete(handler)
+  }
+
+  /** Ask the authoritative host for a full state resync (rate-limited to 1/s). */
+  requestResync() {
+    if (!this.connected) return
+    if (this.lastResyncRequest && Date.now() - this.lastResyncRequest < 1000) return
+    this.lastResyncRequest = Date.now()
+    if (this.isHost) {
+      for (const fn of this.resyncHandlers) fn()
+    } else {
+      this.rpc('resync:request', {}, 'host')
+    }
   }
 
   /** Toggle this peer's Ready flag; the host rebroadcasts authoritative lobby state. */
@@ -364,8 +408,11 @@ export class NetManager {
       }
     })
     this.onRpc('lobby:denied', (data) => {
-      const reason = data?.reason === 'full' ? 'full' : 'password'
-      this.lastError = reason === 'full' ? `Room "${this.room}" is full` : 'Wrong room password'
+      const reason = data?.reason === 'full' ? 'full' : data?.reason === 'version' ? 'version' : data?.reason === 'project' ? 'project' : 'password'
+      this.lastError = reason === 'full' ? `Room "${this.room}" is full`
+        : reason === 'version' ? 'Protocol version mismatch — update the game'
+        : reason === 'project' ? 'Project mismatch — this room hosts a different game'
+        : 'Wrong room password'
       for (const fn of this.lobbyDeniedHandlers) fn(reason)
       this.disconnect()
     })
@@ -559,6 +606,7 @@ export class NetManager {
     this.manualDisconnect = false
     this.reconnectAttempts = 0
     this.relayHostId = ''
+    this.trackedHostId = this.peerId
     const url = (opts.url || '').trim()
     this.activeUrl = url
     this.authToken = opts.token || ''
@@ -609,6 +657,7 @@ export class NetManager {
       if (!lobby) throw new Error('Could not join Steam lobby')
       this.peerId = user.steamId
       this.peerName = user.name
+      this.trackedHostId = this.peerId
       this.room = lobby.id
       this.peers.clear()
       this.peers.set(this.peerId, { id: this.peerId, name: this.peerName, isHost: true, rttMs: 0, joinedAt: this.selfSince })
@@ -639,7 +688,7 @@ export class NetManager {
         if (!pkt || typeof pkt !== 'object') return
         this.deliverIncoming({ ...pkt, from: fromSteamId } as NetPacket)
       })
-      this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, since: this.selfSince } })
+      this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, since: this.selfSince, v: this.protocolVersion, pid: this.clientInfo?.pid || undefined } })
       this.startPingLoop()
       this.initLobby()
       return true
@@ -681,12 +730,12 @@ export class NetManager {
     this.connected = Boolean(this.bc || this.useParentBridge)
     if (!this.connected) { this.lastError = 'BroadcastChannel is not supported'; return Promise.resolve(false) }
     this.isHost = true
-    this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, since: this.selfSince } })
+    this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, since: this.selfSince, v: this.protocolVersion, pid: this.clientInfo?.pid || undefined } })
     // Re-announce join once after 350ms so a slightly slower second iframe/tab always sees us
     if (typeof window !== 'undefined') {
       this.defer(() => {
         if (this.connected && !this.ws) {
-          this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, since: this.selfSince } })
+          this.sendRaw({ type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, since: this.selfSince, v: this.protocolVersion, pid: this.clientInfo?.pid || undefined } })
         }
       }, 350)
     }
@@ -723,7 +772,7 @@ export class NetManager {
         opened = true
         // A WebSocket TCP upgrade is not a successful room join. Wait for the
         // server's authoritative roster, so invalid rooms/tokens return false.
-        const pkt: NetPacket = { type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, webrtc: enableWebRTC, token: this.authToken, password: this.lobbyOpts?.password || undefined, lobby: this.lobbyMeta() } }
+        const pkt: NetPacket = { type: 'join', from: this.peerId, room: this.room, ts: Date.now(), payload: { name: this.peerName, webrtc: enableWebRTC, token: this.authToken, password: this.lobbyOpts?.password || undefined, lobby: this.lobbyMeta(), v: this.protocolVersion, pid: this.clientInfo?.pid || undefined } }
         try { ws.send(JSON.stringify(pkt)); this.txPackets++ }
         catch (err) { this.lastError = `Failed to send room join: ${String(err)}`; ws.close(); done(false) }
       }
@@ -871,6 +920,16 @@ export class NetManager {
       this.rxPackets++
       switch (pkt.type) {
         case 'join': {
+          // v3.2 networking: the host validates advertised protocol version and
+          // project identity before admitting a peer (mirrors lobby enforcement).
+          if (this.isHost && this.connected && pkt.payload?.v && pkt.payload.v !== this.protocolVersion) {
+            this.rpc('lobby:denied', { reason: 'version' }, pkt.from)
+            return
+          }
+          if (this.isHost && this.connected && pkt.payload?.pid && this.clientInfo?.pid && pkt.payload.pid !== this.clientInfo.pid) {
+            this.rpc('lobby:denied', { reason: 'project' }, pkt.from)
+            return
+          }
           const isNew = !this.peers.has(pkt.from)
           this.peers.set(pkt.from, {
             id: pkt.from,
@@ -888,7 +947,7 @@ export class NetManager {
             to: pkt.from,
             room: this.room,
             ts: Date.now(),
-            payload: { name: this.peerName, isHost: this.isHost, since: this.selfSince },
+            payload: { name: this.peerName, isHost: this.isHost, since: this.selfSince, v: this.protocolVersion, pid: this.clientInfo?.pid || undefined },
           })
           if (this.mode === 'p2p-webrtc' && this.peerId < pkt.from) {
             void this.initiateWebRTC(pkt.from).catch(error => this.rtcError(pkt.from, error))
@@ -897,6 +956,12 @@ export class NetManager {
           break
         }
         case 'welcome': {
+          if (pkt.payload?.v && pkt.payload.v !== this.protocolVersion) {
+            this.lastError = 'Protocol version mismatch — update the game'
+            for (const fn of this.lobbyDeniedHandlers) fn('version')
+            this.disconnect()
+            return
+          }
           const isNew = !this.peers.has(pkt.from)
           this.peers.set(pkt.from, {
             id: pkt.from,
@@ -1011,6 +1076,13 @@ export class NetManager {
     const hostId = lobbyOwner || creator || ordered[0]?.id || this.peerId
     this.isHost = hostId === this.peerId
     for (const p of this.peers.values()) p.isHost = p.id === hostId
+    if (this.trackedHostId && hostId !== this.trackedHostId) {
+      const previous = this.trackedHostId
+      this.trackedHostId = hostId
+      for (const fn of this.hostChangeHandlers) fn(hostId, previous)
+    } else {
+      this.trackedHostId = hostId
+    }
   }
 
   private rtcError(id: string, error: unknown) {
@@ -1162,6 +1234,7 @@ export class NetManager {
     }
     this.rtcPeers.clear()
     this.peers.clear()
+    this.trackedHostId = ''
     this.lobbyState = null
     this.lobbyReadyByPeer.clear()
     this.lobbyAuthed.clear()
