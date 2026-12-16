@@ -170,7 +170,7 @@ export function createRelayServer({ token = process.env.MINIFORGE_RELAY_TOKEN ||
       return
     }
     const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
     const c = { socket, peerId: '', room: '', name: '', since: 0, closed: false, buffer: Buffer.alloc(0), rate: 0, rateAt: Date.now() }
     clients.add(c)
     const parseChunk = (chunk) => {
@@ -182,7 +182,7 @@ export function createRelayServer({ token = process.env.MINIFORGE_RELAY_TOKEN ||
         if (!fin || !masked || (opcode !== 1 && opcode !== 8 && opcode !== 9 && opcode !== 10)) return close(c, 1002)
         let len = b & 0x7f, off = 2
         if (len === 126) { if (c.buffer.length < 4) break; len = c.buffer.readUInt16BE(2); off = 4 }
-        if (len === 127) { if (c.buffer.length < 10) break; const wide = c.buffer.readBigUInt64BE(2); if (wide > BigInt(MAX_PACKET_BYTES)) return close(c, 1009); len = Number(wide); off = 10 }
+        else if (len === 127) { if (c.buffer.length < 10) break; const wide = c.buffer.readBigUInt64BE(2); if (wide > BigInt(MAX_PACKET_BYTES)) return close(c, 1009); len = Number(wide); off = 10 }
         if (len > MAX_PACKET_BYTES) return close(c, 1009)
         if (c.buffer.length < off + 4 + len) break
         const mask = c.buffer.subarray(off, off + 4)
