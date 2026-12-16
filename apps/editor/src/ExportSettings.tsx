@@ -1,7 +1,11 @@
 import React, { useState } from 'react'
-import { Settings2, Upload, RotateCcw, Monitor, Globe, Package } from 'lucide-react'
+import { Settings2, Upload, RotateCcw, Monitor, Globe, Package, ShieldCheck, AlertTriangle, CheckCircle2, Info, Wrench } from 'lucide-react'
 import {
+  auditProject,
   defaultExportSettings,
+  removeUnusedTextures,
+  type AuditFinding,
+  type AuditReport,
   type ExportSettingsConfig,
   type Project,
 } from '../../../packages/project-schema/src'
@@ -25,6 +29,8 @@ export function ExportSettingsPanel({
   }
 
   const [iconErr, setIconErr] = useState('')
+  // v3.3 Pre-Export Audit
+  const [audit, setAudit] = useState<AuditReport | null>(null)
 
   const patchCfg = (patch: Partial<ExportSettingsConfig>) => {
     edit((n) => {
@@ -256,6 +262,95 @@ export function ExportSettingsPanel({
             style={{ width: 64, height: 28, padding: 2 }}
           />
         </Field>
+      </div>
+
+      {/* v3.3 Pre-Export Audit */}
+      <div style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 12, background: 'var(--panel)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <strong style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6, color: '#7ee787' }}>
+            <ShieldCheck size={13} /> Pre-Export Audit (v3.3)
+          </strong>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="mf-btn"
+              style={{ fontSize: 11.5 }}
+              onClick={() => {
+                if (!audit) return
+                edit((n) => {
+                  const removed = removeUnusedTextures(n)
+                  setAudit(auditProject(n, { steamEnabled: Boolean(n.settings.steam?.enabled) }))
+                  setIconErr(removed ? `Cleaned ${removed} unused texture asset(s)` : '')
+                })
+              }}
+              disabled={!audit || !audit.stats.unusedTextures.length}
+              title={audit?.stats.unusedTextures.length ? 'Remove texture assets not referenced anywhere' : 'No unused textures found yet'}
+            >
+              <Wrench size={12} /> Clean Unused Textures{audit ? ` (${audit.stats.unusedTextures.length})` : ''}
+            </button>
+            <button
+              type="button"
+              className="mf-primary"
+              style={{ padding: '5px 10px', fontSize: 11.5 }}
+              onClick={() => setAudit(auditProject(p, { steamEnabled: Boolean(p.settings.steam?.enabled) }))}
+            >
+              <ShieldCheck size={12} /> Run Audit
+            </button>
+          </div>
+        </div>
+        {audit ? (
+          <>
+            <div style={{ display: 'flex', gap: 10, fontSize: 11.5, color: 'var(--muted)', flexWrap: 'wrap' }}>
+              <span style={{ color: audit.counts.errors ? '#ff7b72' : '#7ee787' }}>{audit.counts.errors} errors</span>
+              <span style={{ color: audit.counts.warnings ? '#fbbf24' : '#7ee787' }}>{audit.counts.warnings} warnings</span>
+              <span>{audit.counts.infos} hints</span>
+              <span>· {audit.stats.assets} assets · {audit.stats.entities} entities</span>
+              <span style={{ fontWeight: 700, color: audit.readyToExport ? '#7ee787' : '#ff7b72' }}>
+                {audit.readyToExport ? 'Ready to export' : 'Fix errors before building'}
+              </span>
+            </div>
+            {audit.findings.length === 0 ? (
+              <div style={{ fontSize: 12, color: '#7ee787', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <CheckCircle2 size={13} /> Everything looks clean — no broken links, no missing icons, settings valid.
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 240, overflowY: 'auto' }}>
+                {audit.findings.map((f: AuditFinding, i: number) => (
+                  <div
+                    key={i}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 6,
+                      fontSize: 11.5,
+                      padding: '6px 9px',
+                      borderRadius: 7,
+                      background: f.severity === 'error' ? 'rgba(229,83,75,0.1)' : f.severity === 'warning' ? 'rgba(251,191,36,0.08)' : 'rgba(148,163,184,0.07)',
+                      border: '1px solid var(--border)',
+                    }}
+                  >
+                    {f.severity === 'error' ? (
+                      <AlertTriangle size={12} style={{ color: '#ff7b72', flexShrink: 0, marginTop: 2 }} />
+                    ) : f.severity === 'warning' ? (
+                      <AlertTriangle size={12} style={{ color: '#fbbf24', flexShrink: 0, marginTop: 2 }} />
+                    ) : (
+                      <Info size={12} style={{ color: '#8b9bb0', flexShrink: 0, marginTop: 2 }} />
+                    )}
+                    <span style={{ flex: 1, color: 'var(--text)', lineHeight: 1.4 }}>{f.message}</span>
+                    <span style={{ fontSize: 9.5, color: '#64748b', textTransform: 'uppercase', flexShrink: 0, marginTop: 2 }}>{f.area}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        ) : (
+          <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.5 }}>
+            Run a one-click pre-flight check before building: broken asset links, script/audio components with empty
+            assets, unused textures (with optional cleanup), app icon, SemVer version, bundle identifier and Steam
+            AppID / Rich Presence.
+          </div>
+        )}
+        {iconErr && <div style={{ fontSize: 11.5, color: '#7ee787' }}>{iconErr}</div>}
       </div>
     </div>
   )
