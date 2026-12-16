@@ -11,6 +11,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { createWorld } from '../../../packages/graphics/src'
+import { OnboardingTips } from './OnboardingTips'
 import { Vector3 } from '../../../packages/graphics/src/scene'
 import { getScene, validateProject, type Project } from '../../../packages/project-schema/src'
 import { templates as STARTER_TEMPLATES, type TemplateId } from '../../../templates'
@@ -265,6 +266,8 @@ export function ProjectHub({
 
       {/* Main Content */}
       <div style={{ maxWidth: 1120, width: '100%', margin: '0 auto', padding: '28px 28px 48px', display: 'flex', flexDirection: 'column', gap: 28 }}>
+        {/* v3.3 Interactive Onboarding: contextual first steps */}
+        <OnboardingTips />
         {/* Action Bar & Current Project */}
         <div style={{ display: 'grid', gridTemplateColumns: canResume && currentProject ? '1.35fr 1fr' : '1fr', gap: 18 }}>
           {canResume && currentProject && (
