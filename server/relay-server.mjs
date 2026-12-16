@@ -170,7 +170,7 @@ export function createRelayServer({ token = process.env.MINIFORGE_RELAY_TOKEN ||
       return
     }
     const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
     const c = { socket, peerId: '', room: '', name: '', since: 0, closed: false, buffer: Buffer.alloc(0), rate: 0, rateAt: Date.now() }
     clients.add(c)
     const parseChunk = (chunk) => {
