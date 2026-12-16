@@ -568,6 +568,8 @@ export async function startGame(
       net.listRooms(url || lobbyCfg.url, timeoutMs),
     onLobbyState: (handler: (state: LobbyState) => void) => net.onLobbyState(handler),
     onLobbyStart: (handler: () => void) => net.onLobbyStart(handler),
+    requestResync: () => net.requestResync(),
+    onHostChange: (handler: (newHostId: string, oldHostId: string) => void) => net.onHostChange(handler),
   }
 
   // Pre-assign deterministic role peerId before scripts start; connect after scene load
@@ -669,6 +671,23 @@ export async function startGame(
   })
   net.onLobbyState((state) => emit('lobby.state', state))
   net.onLobbyStart(() => emit('lobby.start', { room: net.room }))
+  // v3.2 networking resilience: project identity + resync + host-change semantics
+  net.clientInfo = { pid: project.id, pn: project.name }
+  net.onHostChange((newHostId, oldHostId) => {
+    emit('net.hostChanged', { newHostId, oldHostId, imHost: net.isHost })
+    if (net.isHost) {
+      // The migrated host may hold a stale mirror — force a full authoritative resync.
+      lastSentEntityVars.clear()
+      lastSentEntityActive.clear()
+      netSyncAccum = 999
+    }
+  })
+  net.onResyncRequest(() => {
+    lastSentEntityVars.clear()
+    lastSentEntityActive.clear()
+    netSyncAccum = 999
+    emit('net.resynced', {})
+  })
   const touchCtrl = new TouchController(
     container,
     world.renderer.domElement,
@@ -1960,9 +1979,6 @@ export async function startGame(
         startingScene = false
       }
       updateUI()
-      // v3.2 Lobby QoL: auto-show the built-in lobby on the menu screen.
-      if (mpCfg.lobbyUI && mpCfg.mode && mpCfg.mode !== 'singleplayer' && phase === 'menu' && !overlay.lobby?.isOpen)
-        overlay.lobby?.open(lobbyCfg)
       last = performance.now()
     } finally {
       if (generation === revision) busy = false
