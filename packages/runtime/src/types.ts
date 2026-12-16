@@ -659,6 +659,10 @@ export interface NetAPI {
   onLobbyState(handler: (state: LobbyState) => void): () => void
   /** Fires on every peer when the lobby host starts the match. */
   onLobbyStart(handler: () => void): () => void
+  /** Ask the authoritative host for a full state resync (rate-limited; runs locally as host). */
+  requestResync(): void
+  /** Subscribe to host migration events (new host elected after the old one left). */
+  onHostChange(handler: (newHostId: string, oldHostId: string) => void): () => void
 }
 
 export interface SteamAPI {
